@@ -15,8 +15,15 @@ cd MTSI-final-project
 
 Run the logging script:
 ```sh
-python merged_log_IMU.py  
+python merged_log_IMU.py
 ```
+
+To save logs to a subdirectory under `data/`:
+```sh
+python merged_log_IMU.py -d <subdirectory>
+```
+
+The `-d` / `--data-dir` flag sets the subdirectory under `data/` where CSV logs are saved. Defaults to `data/`.
 
 Red Button toggles start/stop recording.
 

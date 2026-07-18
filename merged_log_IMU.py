@@ -23,10 +23,11 @@ Find the Arduino's port first with:
 SERIAL_PORT below to match what you see)
 
 Run with:
-    python3 log_arduino_serial.py
+    python3 merged_log_IMU.py [-d DATA_DIR]
 Stop with Ctrl+C.
 """
 
+import argparse
 import serial
 import csv
 import time
@@ -37,7 +38,6 @@ import RPi.GPIO as GPIO
 
 SERIAL_PORT = "/dev/ttyACM0"   # change if `ls /dev/tty*` shows a different name
 BAUD_RATE = 115200
-DATA_DIR = "data"
 TOGGLE_BUTTON_PIN = 27   # flips the True/False "toggle" field
 RECORD_BUTTON_PIN = 22   # starts/stops logging to CSV
 BUZZER_PIN = 23          # buzzes on button actions
@@ -145,7 +145,9 @@ def parse_line(line):
     return result
 
 
-def main():
+def main(data_dir=None):
+    save_dir = os.path.join("data", data_dir) if data_dir else "data"
+
     setup_buttons()
 
     try:
@@ -156,7 +158,7 @@ def main():
         GPIO.cleanup()
         sys.exit(1)
 
-    os.makedirs(DATA_DIR, exist_ok=True)
+    os.makedirs(save_dir, exist_ok=True)
 
     print(f"Connected to {SERIAL_PORT} at {BAUD_RATE} baud. Waiting for recording to start (press GPIO{RECORD_BUTTON_PIN})...")
     time.sleep(2)  # let the Arduino finish its reset/boot after the port opens
@@ -195,7 +197,7 @@ def main():
                     if csv_file is not None:
                         csv_file.close()
                     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                    output_csv = os.path.join(DATA_DIR, f"imu_log_{timestamp}.csv")
+                    output_csv = os.path.join(save_dir, f"imu_log_{timestamp}.csv")
                     csv_file = open(output_csv, "w", newline="")
                     csv_writer = None
                     start_new_file = False
@@ -223,4 +225,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Log Arduino IMU data to CSV")
+    parser.add_argument(
+        "-d", "--data-dir",
+        default=None,
+        help="Subdirectory under data/ to save CSV logs (default: data/)",
+    )
+    args = parser.parse_args()
+    main(data_dir=args.data_dir)
