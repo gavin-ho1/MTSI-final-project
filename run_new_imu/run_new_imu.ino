@@ -169,34 +169,23 @@ void loop() {
 
   unsigned long curTime = millis();
   if (curTime - lastPrintTime > 1000 / printFrequency) {
-    Serial.print("Accel (g)  X: ");
-    Serial.print(ax, 3);
-    Serial.print("  Y: ");
-    Serial.print(ay, 3);
-    Serial.print("  Z: ");
-    Serial.println(az, 3);
+    // Single-line, dictionary-style output - handy for logging/plotting tools
+    // that expect one record per line. time/dt are included so you can check
+    // actual sample timing/rate rather than assuming it matches printFrequency.
+    Serial.print("time : "); Serial.print(curTime); Serial.print(",");
+    Serial.print("dt : "); Serial.print(dt, 4); Serial.print(",");
+    Serial.print("ax : "); Serial.print(ax, 3); Serial.print(",");
+    Serial.print("ay : "); Serial.print(ay, 3); Serial.print(",");
+    Serial.print("az : "); Serial.print(az, 3); Serial.print(",");
+    Serial.print("gx : "); Serial.print(gx, 2); Serial.print(",");
+    Serial.print("gy : "); Serial.print(gy, 2); Serial.print(",");
+    Serial.print("gz : "); Serial.print(gz, 2); Serial.print(",");
+    Serial.print("roll : "); Serial.print(roll, 1); Serial.print(",");
+    Serial.print("pitch : "); Serial.print(pitch, 1); Serial.print(",");
+    Serial.print("yaw : "); Serial.print(yaw, 1); Serial.print(",");
+    Serial.print("tilt : "); Serial.print(tilt, 1); Serial.print(",");
+    Serial.print("loopFreq : "); Serial.println(printFrequency * loopCount);
 
-    Serial.print("Gyro (deg/s)  X: ");
-    Serial.print(gx, 2);
-    Serial.print("  Y: ");
-    Serial.print(gy, 2);
-    Serial.print("  Z: ");
-    Serial.println(gz, 2);
-
-    Serial.print("Orientation - roll: ");
-    Serial.print(roll, 1);
-    Serial.print("  pitch: ");
-    Serial.print(pitch, 1);
-    Serial.print("  yaw: ");
-    Serial.println(yaw, 1);
-
-    Serial.print("Tilt - from calibrated reference (deg): ");
-    Serial.println(tilt, 1);
-
-    Serial.print("Loop frequency: ");
-    Serial.println(printFrequency * loopCount);
-
-    Serial.println("---");
     lastPrintTime = curTime;
     loopCount = 0;
   }
