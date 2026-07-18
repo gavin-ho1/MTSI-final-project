@@ -24,10 +24,12 @@ import serial
 import csv
 import time
 import sys
+import os
+from datetime import datetime
 
 SERIAL_PORT = "/dev/ttyACM0"   # change if `ls /dev/tty*` shows a different name
 BAUD_RATE = 115200
-OUTPUT_CSV = "imu_log.csv"
+DATA_DIR = "data"
 
 
 def parse_line(line):
@@ -55,10 +57,14 @@ def main():
         print("Check the port name with: ls /dev/tty* | grep -E 'ACM|USB'")
         sys.exit(1)
 
-    print(f"Connected to {SERIAL_PORT} at {BAUD_RATE} baud. Logging to {OUTPUT_CSV}...")
+    os.makedirs(DATA_DIR, exist_ok=True)
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    output_csv = os.path.join(DATA_DIR, f"imu_log_{timestamp}.csv")
+
+    print(f"Connected to {SERIAL_PORT} at {BAUD_RATE} baud. Logging to {output_csv}...")
     time.sleep(2)  # let the Arduino finish its reset/boot after the port opens
 
-    csv_file = open(OUTPUT_CSV, "w", newline="")
+    csv_file = open(output_csv, "w", newline="")
     csv_writer = None  # created once we know the field names from the first good line
 
     try:
