@@ -18,5 +18,6 @@ Run the logging script:
 python merged_log_IMU.py  
 ```
 
-Red Button toggles start/stop recording
+Red Button toggles start/stop recording.
+
 Black Button toggles Fall/no Fall label when recording. When not recording, it deletes the last recording session
