@@ -20,4 +20,6 @@ python merged_log_IMU.py
 
 Red Button toggles start/stop recording.
 
-Black Button toggles Fall/no Fall label when recording. When not recording, it deletes the last recording session
+Black Button toggles Fall/no Fall label when recording. When not recording, it deletes the last recording session.
+
+**NOTE:** THe toggle does not happen until the button is released. If you care about timing during data collection, keep this in mind.
