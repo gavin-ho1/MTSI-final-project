@@ -16,7 +16,7 @@ const int SCL2_pin = A3;
 
 const int LED_pin = 6;
 const int SERVO_pin = 5;    // servo signal wire connects directly here (no MOSFET in signal path)
-const float GYRO_THRESHOLD = 30.0;  // degrees per second
+const float GYRO_THRESHOLD = 115.0;  // degrees per second
 
 const int SERVO_REST_ANGLE = 0;       // position when below threshold
 const int SERVO_TRIGGERED_ANGLE = 90; // position when threshold exceeded
