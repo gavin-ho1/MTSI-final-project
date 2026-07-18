@@ -40,24 +40,44 @@ BAUD_RATE = 115200
 DATA_DIR = "data"
 TOGGLE_BUTTON_PIN = 27   # flips the True/False "toggle" field
 RECORD_BUTTON_PIN = 22   # starts/stops logging to CSV
+BUZZER_PIN = 23          # buzzes on button actions
+BUZZ_DURATION = 0.3      # seconds
+START_FREQ = 784   # G5 - recording started
+STOP_FREQ = 392    # G4 - recording stopped
+TOGGLE_FREQ = 1319 # E6 - toggle button set to True / delete action
 
 # --- Button states ---
 toggle_state = False
 recording = False
 start_new_file = False  # set True when record button flips recording on
 last_csv_path = None    # path of the most recently closed recording, for deletion
+_buzzer_pwm = None
+
+
+def _beep(freq):
+    """Buzzes once at the given frequency."""
+    _buzzer_pwm.ChangeFrequency(freq)
+    _buzzer_pwm.start(50)
+    time.sleep(BUZZ_DURATION)
+    _buzzer_pwm.stop()
+    print(f"[buzzer] beep at {freq} Hz")
 
 
 def _on_toggle_press(channel):
     """Called on falling edge (button pressed, pin pulled to GND).
 
-    While recording is running: flips the toggle field as usual.
+    Always beeps once at TOGGLE_FREQ.
+    While recording is running: sets the toggle field to True. Once True,
+    it stays True for the rest of the recording session (resets to False
+    only when a new CSV file starts).
     While recording is stopped: deletes the last recorded CSV file instead.
     """
     global toggle_state
+    _beep(TOGGLE_FREQ)
     if recording:
-        toggle_state = not toggle_state
-        print(f"[toggle button] toggle -> {toggle_state}")
+        if not toggle_state:
+            toggle_state = True
+            print(f"[toggle button] toggle -> {toggle_state}")
     else:
         _delete_last_recording()
 
@@ -87,13 +107,19 @@ def _on_record_press(channel):
     recording = not recording
     if recording:
         start_new_file = True
+        _beep(START_FREQ)
+    else:
+        _beep(STOP_FREQ)
     print(f"[record button] recording -> {recording}")
 
 
 def setup_buttons():
+    global _buzzer_pwm
     GPIO.setmode(GPIO.BCM)
     GPIO.setup(TOGGLE_BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
     GPIO.setup(RECORD_BUTTON_PIN, GPIO.IN, pull_up_down=GPIO.PUD_UP)
+    GPIO.setup(BUZZER_PIN, GPIO.OUT)
+    _buzzer_pwm = GPIO.PWM(BUZZER_PIN, START_FREQ)
     GPIO.add_event_detect(
         TOGGLE_BUTTON_PIN, GPIO.FALLING, callback=_on_toggle_press, bouncetime=200
     )
