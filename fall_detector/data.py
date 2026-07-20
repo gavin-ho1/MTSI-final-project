@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+from tqdm import tqdm
 
 from .config import ACCEL_COLUMNS, Config, DataConfig
 
@@ -159,16 +160,20 @@ def load_clip(path: str, activity: str, cfg: DataConfig) -> Clip:
 
 def load_all_clips(cfg: DataConfig) -> List[Clip]:
     """Load every CSV under data_root, one Clip each. Class = top-level dir."""
-    clips: List[Clip] = []
+    tasks: List[Tuple[str, str]] = []  # (path, activity)
     for activity in sorted(os.listdir(cfg.data_root)):
         adir = os.path.join(cfg.data_root, activity)
         if not os.path.isdir(adir):
             continue
         for path in sorted(glob.glob(os.path.join(adir, "**", "*.csv"), recursive=True)):
-            try:
-                clips.append(load_clip(path, activity, cfg))
-            except ValueError:
-                continue  # skip empty/corrupt files
+            tasks.append((path, activity))
+
+    clips: List[Clip] = []
+    for path, activity in tqdm(tasks, desc="loading clips", unit="clip"):
+        try:
+            clips.append(load_clip(path, activity, cfg))
+        except ValueError:
+            continue  # skip empty/corrupt files
     if not clips:
         raise RuntimeError(f"no CSV clips found under {cfg.data_root}")
     return clips

@@ -53,15 +53,27 @@ class RealTimeFallDetector:
         self.sigma = None if a["sigma"] is None else np.asarray(a["sigma"], dtype=np.float64)
         self.trans = None if a["trans"] is None else np.asarray(a["trans"], dtype=np.float64)
         self.h = float(a["h"])
+        # kalman mode:
+        self.kalman_q = float(a.get("kalman_q", 0.0) or 0.0)
+        self.kalman_r = float(a.get("kalman_r", 0.0) or 0.0)
+        # cusum mode:
+        self.cusum_mu0 = float(a.get("cusum_mu0", 0.0) or 0.0)
+        self.cusum_k = float(a.get("cusum_k", 0.0) or 0.0)
 
         self.reset()
 
     def reset(self) -> None:
         """Clear buffers/alarm state. Call after a fired event before reuse."""
         self._buf: deque = deque(maxlen=self.window)
-        self._run = 0                                  # threshold persistence counter
-        self._alpha = np.array([1.0, 0.0, 0.0, 0.0])   # HMM forward state
-        self.fired = False                             # latched once an alarm fires
+        self._run = 0                                  # threshold/kalman persistence counter
+        self._cusum_s = 0.0                             # CUSUM accumulator
+        self._kalman_x: Optional[float] = None          # Kalman filtered estimate
+        self._kalman_p = 1.0                            # Kalman estimate variance
+        if self.mu is not None:
+            n = len(self.mu)
+            self._alpha = np.zeros(n)
+            self._alpha[0] = 1.0                        # HMM forward state
+        self.fired = False                              # latched once an alarm fires
 
     # ------------------------------------------------------------------
     @torch.no_grad()
@@ -76,13 +88,40 @@ class RealTimeFallDetector:
         if self.alarm_mode == "threshold":
             self._run = self._run + 1 if risk >= self.threshold else 0
             return self._run >= self.persistence
-        # HMM incremental forward (uses full history via retained alpha).
+
+        if self.alarm_mode == "kalman":
+            if self._kalman_x is None:
+                self._kalman_x = risk               # initialise on first sample
+            else:
+                p_pred = self._kalman_p + self.kalman_q
+                denom = p_pred + self.kalman_r
+                k_gain = p_pred / denom if denom > 0 else 0.0
+                self._kalman_x = self._kalman_x + k_gain * (risk - self._kalman_x)
+                self._kalman_p = (1 - k_gain) * p_pred
+            self._run = self._run + 1 if self._kalman_x >= self.threshold else 0
+            return self._run >= self.persistence
+
+        if self.alarm_mode == "cusum":
+            self._cusum_s = max(0.0, self._cusum_s + (risk - self.cusum_mu0 - self.cusum_k))
+            return bool(self._cusum_s > self.h)
+
+        # HMM family (hmm2 / hmm4_early / hmm4): incremental forward filter,
+        # uses full history via the retained alpha vector.
+        n = len(self.mu)
         emis = np.exp(-0.5 * ((risk - self.mu) / self.sigma) ** 2) / self.sigma
         alpha = (self._alpha @ self.trans) * emis
         s = alpha.sum()
-        self._alpha = alpha / s if s > 0 else np.array([1.0, 0, 0, 0])
-        fire_prob = (self._alpha[2] + self._alpha[3] if self.alarm_mode == "hmm4_early"
-                     else self._alpha[3])
+        if s > 0:
+            self._alpha = alpha / s
+        else:
+            self._alpha = np.zeros(n)
+            self._alpha[0] = 1.0
+        if self.alarm_mode == "hmm2":
+            fire_prob = self._alpha[1]
+        elif self.alarm_mode == "hmm4_early":
+            fire_prob = self._alpha[2] + self._alpha[3]
+        else:  # hmm4
+            fire_prob = self._alpha[3]
         return bool(fire_prob > self.h)
 
     def update(self, sample: Dict[str, float]) -> Dict[str, object]:

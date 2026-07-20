@@ -14,6 +14,7 @@ from typing import List
 
 import numpy as np
 import torch
+from tqdm import tqdm
 
 from .config import Config
 from .data import (Clip, fit_normalizer, load_all_clips, stratified_folds)
@@ -51,7 +52,9 @@ def run_cv(cfg: Config, verbose: bool = True):
     folds = stratified_folds(clips, cfg.eval.n_folds, cfg.eval.seed)
     all_idx = np.arange(len(clips))
     fold_results = []
-    for k, test_idx in enumerate(folds):
+    fold_iter = tqdm(list(enumerate(folds)), desc="CV folds", unit="fold") if verbose \
+        else enumerate(folds)
+    for k, test_idx in fold_iter:
         train_idx = np.setdiff1d(all_idx, test_idx)
         train_clips = [clips[i] for i in train_idx]
         test_clips = [clips[i] for i in test_idx]
@@ -68,9 +71,9 @@ def run_cv(cfg: Config, verbose: bool = True):
         res = evaluate_clips(model, test_clips, norm, alarm, device)
         fold_results.append(res)
         if verbose:
-            print(f"  fold {k}: det={res.det_rate:.3f} pre-impact={res.preimpact_rate:.3f} "
-                  f"ADLfa={res.adl_fa_rate:.3f} lead={res.median_lead:+.2f}s "
-                  f"AUC={res.roc_auc:.3f}")
+            tqdm.write(f"  fold {k}: det={res.det_rate:.3f} pre-impact={res.preimpact_rate:.3f} "
+                      f"ADLfa={res.adl_fa_rate:.3f} lead={res.median_lead:+.2f}s "
+                      f"AUC={res.roc_auc:.3f}")
 
     summary = summarise(fold_results)
     if verbose:
@@ -95,7 +98,7 @@ def main():
     ap.add_argument("--d-model", type=int, default=64)
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--alarm-mode", default="hmm4_early",
-                    choices=["threshold", "hmm4_early", "hmm4"])
+                    choices=["threshold", "hmm2", "hmm4_early", "hmm4", "kalman", "cusum"])
     ap.add_argument("--alarm-loss-weight", type=float, default=0.5)
     ap.add_argument("--hazard-loss-weight", type=float, default=0.3)
     ap.add_argument("--folds", type=int, default=5)

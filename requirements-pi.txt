@@ -1,0 +1,18 @@
+# Extra dependencies for scripts that run ON the Raspberry Pi and talk to real
+# hardware (merged_log_IMU.py, log_arduino_serial.py, fall_detector/live_alarm.py).
+# These do not build on macOS/Windows dev machines, so they're kept out of the
+# main requirements.txt. Install on the Pi with:
+#     pip install -r requirements.txt -r requirements-pi.txt
+#
+# If your venv was created without --system-site-packages, any RPi.GPIO
+# installed system-wide (e.g. via apt) will NOT be visible here -- pip install
+# it into the venv directly, as below.
+
+pyserial>=3.5
+
+# RPi.GPIO works on Pi 1-4. On a Raspberry Pi 5 (different GPIO chip, RP1) it
+# does NOT work -- use rpi-lgpio instead, which is a drop-in replacement that
+# still provides the "RPi.GPIO" import. Uncomment whichever matches your board:
+
+RPi.GPIO>=0.7.1
+# rpi-lgpio>=0.6        # Pi 5 only -- comment out RPi.GPIO above and use this instead

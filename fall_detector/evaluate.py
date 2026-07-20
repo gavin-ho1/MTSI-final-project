@@ -4,6 +4,14 @@ The model emits a causal per-token risk stream r_1..r_T. An alarm filter turns
 that stream into a single decision: did it fire, and at which token. Because the
 clinical goal is to fire BEFORE impact, the key metrics are the pre-impact
 detection rate and the median lead time before impact.
+
+Alarm modes (see AlarmConfig in config.py for the full rationale):
+    threshold   persistence-gated raw risk >= threshold
+    hmm2        2-state HMM (not-falling / falling)
+    hmm4_early  4-state HMM, fires on preonset+impact (most sensitive)
+    hmm4        4-state HMM, fires on impact state only (conservative)
+    kalman      scalar Kalman filter smooths the risk stream before thresholding
+    cusum       cumulative-sum changepoint detector (needs sustained rise)
 """
 
 from __future__ import annotations
@@ -35,7 +43,7 @@ def stream_risk(model: torch.nn.Module, clip: Clip, norm: Normalizer,
 # Alarm filters
 # ----------------------------------------------------------------------------
 
-def _hmm_transition(stay: List[float], skip: bool) -> np.ndarray:
+def _hmm_transition_4(stay: List[float], skip: bool) -> np.ndarray:
     """4-state transition matrix. State 3 (impact) is absorbing."""
     a0, a1, a2 = stay
     if skip:
@@ -55,25 +63,48 @@ def _hmm_transition(stay: List[float], skip: bool) -> np.ndarray:
     return T
 
 
+def _hmm_transition_2(a0: float) -> np.ndarray:
+    """2-state transition matrix: not-falling <-> falling (absorbing)."""
+    return np.array([
+        [a0, 1 - a0],
+        [0., 1.],
+    ])
+
+
 @dataclass
 class AlarmFilter:
     cfg: Config
     mode: str
-    # threshold mode:
+    # threshold / kalman modes:
     threshold: float = 0.5
     persistence: int = 2
-    # HMM modes:
-    mu: Optional[np.ndarray] = None      # (4,)
-    sigma: Optional[np.ndarray] = None   # (4,)
-    trans: Optional[np.ndarray] = None   # (4,4)
-    h: float = 0.5
+    # HMM modes (hmm2 / hmm4_early / hmm4):
+    mu: Optional[np.ndarray] = None      # (n_states,)
+    sigma: Optional[np.ndarray] = None   # (n_states,)
+    trans: Optional[np.ndarray] = None   # (n_states, n_states)
+    h: float = 0.5                       # posterior threshold (HMM) / CUSUM threshold
+    # Kalman mode:
+    kalman_q: float = 0.0                # process noise variance
+    kalman_r: float = 0.0                # observation noise variance
+    # CUSUM mode:
+    cusum_mu0: float = 0.0               # baseline (ADL) mean risk
+    cusum_sigma0: float = 0.0            # baseline (ADL) std risk
+    cusum_k: float = 0.0                 # slack (allowance) above baseline
 
     # --- calibration -------------------------------------------------------
     def fit(self, streams: List[np.ndarray], clips: List[Clip]) -> None:
         if self.mode == "threshold":
             self._fit_threshold(streams, clips)
+        elif self.mode == "hmm2":
+            self._fit_hmm(streams, clips, n_states=2)
+        elif self.mode in ("hmm4_early", "hmm4"):
+            self._fit_hmm(streams, clips, n_states=4)
+        elif self.mode == "kalman":
+            self._fit_kalman(streams, clips)
+        elif self.mode == "cusum":
+            self._fit_cusum(streams, clips)
         else:
-            self._fit_hmm(streams, clips)
+            raise ValueError(f"unknown alarm mode: {self.mode}")
 
     def _fit_threshold(self, streams, clips):
         best_f1, best_thr = -1.0, 0.5
@@ -85,28 +116,37 @@ class AlarmFilter:
         self.threshold = float(best_thr)
         self.persistence = self.cfg.alarm.persistence
 
-    def _fit_hmm(self, streams, clips):
+    def _fit_hmm(self, streams, clips, n_states: int):
         # Supervised hard-window emission fit (robust at small n).
-        buckets: List[List[float]] = [[], [], [], []]
+        buckets: List[List[float]] = [[] for _ in range(n_states)]
         for r, c in zip(streams, clips):
             if not c.is_fall:
-                buckets[0].extend(r.tolist())            # ADL -> baseline
+                buckets[0].extend(r.tolist())            # ADL -> baseline / not-falling
                 continue
-            d, imp = c.descent_idx, c.impact_idx
-            buckets[0].extend(r[:max(0, d - 1)].tolist())      # baseline
-            if d > 0:
-                buckets[1].extend(r[max(0, d - 1):d].tolist())  # prodrome
-            buckets[2].extend(r[d:imp + 1].tolist())            # preonset (pre-impact)
-            buckets[3].extend(r[imp:].tolist())                 # impact
-        mu, sigma = np.zeros(4), np.ones(4)
-        for s in range(4):
+            if n_states == 2:
+                d = c.descent_idx
+                buckets[0].extend(r[:d].tolist())               # not-falling
+                buckets[1].extend(r[d:].tolist())                # falling (descent -> end)
+            else:
+                d, imp = c.descent_idx, c.impact_idx
+                buckets[0].extend(r[:max(0, d - 1)].tolist())        # baseline
+                if d > 0:
+                    buckets[1].extend(r[max(0, d - 1):d].tolist())   # prodrome
+                buckets[2].extend(r[d:imp + 1].tolist())             # preonset (pre-impact)
+                buckets[3].extend(r[imp:].tolist())                  # impact
+
+        mu, sigma = np.zeros(n_states), np.ones(n_states)
+        for s in range(n_states):
             if buckets[s]:
                 mu[s] = float(np.mean(buckets[s]))
                 sigma[s] = float(np.std(buckets[s]))
-        # Ensure monotone-ish, non-degenerate emissions.
-        sigma = np.clip(sigma, 0.05, None)
+        sigma = np.clip(sigma, 0.05, None)  # avoid degenerate emissions
         self.mu, self.sigma = mu, sigma
-        self.trans = _hmm_transition(self.cfg.alarm.hmm_stay, self.cfg.alarm.hmm_skip)
+        if n_states == 2:
+            self.trans = _hmm_transition_2(self.cfg.alarm.hmm_stay[0])
+        else:
+            self.trans = _hmm_transition_4(self.cfg.alarm.hmm_stay, self.cfg.alarm.hmm_skip)
+
         # Calibrate firing threshold h on the same calibration set.
         best_f1, best_h = -1.0, 0.5
         for h in np.linspace(0.1, 0.95, 86):
@@ -115,6 +155,46 @@ class AlarmFilter:
             if f1 > best_f1:
                 best_f1, best_h = f1, h
         self.h = float(best_h)
+
+    def _fit_kalman(self, streams, clips):
+        adl_risk = np.concatenate([r for r, c in zip(streams, clips) if not c.is_fall])
+        r_var = float(np.var(adl_risk)) if len(adl_risk) else 0.01
+        r_var = max(r_var, 1e-4)
+        q_var = max(self.cfg.alarm.kalman_q_over_r * r_var, 1e-6)
+        self.kalman_q, self.kalman_r = q_var, r_var
+
+        best_f1, best_thr = -1.0, 0.5
+        for thr in np.linspace(0.05, 0.95, 91):
+            det, fa = self._eval_rate(streams, clips, thr=thr)
+            f1 = _f1(det, 1 - fa)
+            if f1 > best_f1:
+                best_f1, best_thr = f1, thr
+        self.threshold = float(best_thr)
+        self.persistence = self.cfg.alarm.persistence
+
+    def _fit_cusum(self, streams, clips):
+        adl_risk = np.concatenate([r for r, c in zip(streams, clips) if not c.is_fall])
+        mu0 = float(np.mean(adl_risk)) if len(adl_risk) else 0.1
+        sigma0 = max(float(np.std(adl_risk)) if len(adl_risk) else 0.05, 1e-3)
+        k = self.cfg.alarm.cusum_k_std * sigma0
+        self.cusum_mu0, self.cusum_sigma0, self.cusum_k = mu0, sigma0, k
+
+        max_s = max((self._cusum_series(r).max() for r in streams), default=0.05)
+        best_f1, best_h = -1.0, 0.5
+        for h in np.linspace(0.02, max(max_s, 0.05) * 1.05, 150):
+            det, fa = self._eval_rate(streams, clips, h=h)
+            f1 = _f1(det, 1 - fa)
+            if f1 > best_f1:
+                best_f1, best_h = f1, h
+        self.h = float(best_h)
+
+    def _cusum_series(self, risk: np.ndarray) -> np.ndarray:
+        s = 0.0
+        out = np.empty(len(risk))
+        for t, v in enumerate(risk):
+            s = max(0.0, s + (v - self.cusum_mu0 - self.cusum_k))
+            out[t] = s
+        return out
 
     # --- decision ----------------------------------------------------------
     def decide(self, risk: np.ndarray, thr: Optional[float] = None,
@@ -127,10 +207,41 @@ class AlarmFilter:
                 if run >= self.persistence:
                     return True, t
             return False, None
-        # HMM forward filter
+
+        if self.mode == "kalman":
+            thr = self.threshold if thr is None else thr
+            run = 0
+            x, P = float(risk[0]), 1.0
+            if x >= thr:
+                run = 1
+                if run >= self.persistence:
+                    return True, 0
+            for t in range(1, len(risk)):
+                P_pred = P + self.kalman_q
+                denom = P_pred + self.kalman_r
+                K = P_pred / denom if denom > 0 else 0.0
+                x = x + K * (risk[t] - x)
+                P = (1 - K) * P_pred
+                run = run + 1 if x >= thr else 0
+                if run >= self.persistence:
+                    return True, t
+            return False, None
+
+        if self.mode == "cusum":
+            hh = self.h if h is None else h
+            s = 0.0
+            for t, r in enumerate(risk):
+                s = max(0.0, s + (r - self.cusum_mu0 - self.cusum_k))
+                if s > hh:
+                    return True, t
+            return False, None
+
+        # HMM family: hmm2 / hmm4_early / hmm4
         h = self.h if h is None else h
-        post = self._forward(risk)                        # (T, 4)
-        if self.mode == "hmm4_early":
+        post = self._forward(risk)                        # (T, n_states)
+        if self.mode == "hmm2":
+            fire = post[:, 1]
+        elif self.mode == "hmm4_early":
             fire = post[:, 2] + post[:, 3]
         else:  # hmm4: impact state only
             fire = post[:, 3]
@@ -140,13 +251,19 @@ class AlarmFilter:
     def _forward(self, risk: np.ndarray) -> np.ndarray:
         T = self.trans
         mu, sig = self.mu, self.sigma
-        alpha = np.array([1.0, 0.0, 0.0, 0.0])
-        out = np.zeros((len(risk), 4))
+        n = len(mu)
+        alpha = np.zeros(n)
+        alpha[0] = 1.0
+        out = np.zeros((len(risk), n))
         for t, r in enumerate(risk):
             emis = np.exp(-0.5 * ((r - mu) / sig) ** 2) / sig
             alpha = (alpha @ T) * emis
             s = alpha.sum()
-            alpha = alpha / s if s > 0 else np.array([1.0, 0, 0, 0])
+            if s > 0:
+                alpha = alpha / s
+            else:
+                alpha = np.zeros(n)
+                alpha[0] = 1.0
             out[t] = alpha
         return out
 

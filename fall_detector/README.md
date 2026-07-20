@@ -122,7 +122,7 @@ python -m fall_detector.run --seed 1 --output fall_detector/results/seed1.json
 | `--backbone` | `lru` | `lru` \| `gru` \| `lstm` \| `tcn` \| `transformer` |
 | `--d-model` | `64` | hidden / projection width |
 | `--epochs` | `120` | training epochs per fold |
-| `--alarm-mode` | `hmm4_early` | `threshold` \| `hmm4_early` \| `hmm4` |
+| `--alarm-mode` | `hmm4_early` | `threshold` \| `hmm2` \| `hmm4_early` \| `hmm4` \| `kalman` \| `cusum` |
 | `--alarm-loss-weight` | `0.5` | alarm-margin loss weight (0 = off) |
 | `--hazard-loss-weight` | `0.3` | hazard ramp loss weight (0 = off) |
 | `--folds` | `5` | CV folds |
@@ -157,6 +157,76 @@ single-tone button beeps) so a fall alarm is unmistakable. It re-arms itself
 
 ---
 
+## Alarm modes (fixing false alarms)
+
+If the deployed alarm is firing too often on normal activity, the fix is
+usually the **alarm filter**, not the network -- the same risk stream can be
+turned into a decision six different ways:
+
+| Mode | Fires on | False-alarm behavior |
+|---|---|---|
+| `threshold` | raw risk >= threshold, N consecutive tokens | debounced, but reacts to any brief spike that lasts `persistence` tokens |
+| `hmm2` | 2-state HMM (not-falling / falling), posterior of "falling" | simple, but fires as soon as risk transiently favors "falling" -- prone to brief-spike false alarms |
+| `hmm4_early` (default) | 4-state HMM, P(preonset)+P(impact) | most sensitive / earliest lead time, but also most false-alarm-prone -- a brief energetic-ADL spike can push posterior mass into "preonset" |
+| `hmm4` | 4-state HMM, P(impact) only | conservative -- needs to reach the terminal state, rejects brief spikes better than the early variants |
+| `kalman` | Kalman-**filtered** (smoothed) risk >= threshold | averages out brief noise/spikes before thresholding; tune smoothness via `kalman_q_over_r` (lower = smoother = fewer false alarms, more lag) |
+| `cusum` | cumulative sum of (risk - baseline - slack) crosses a threshold | classic changepoint detector -- needs a **sustained** rise above baseline to accumulate, ignores brief spikes by design; tune slack via `cusum_k_std` |
+
+Note: state *count* isn't the deciding factor here -- `hmm2` behaves like
+`hmm4_early`, both firing on "is risk currently elevated at all", which is
+exactly what a brief jog/sit-down spike can trigger. `hmm4` (impact-only),
+`kalman`, and `cusum` all require **sustained** elevated risk before firing,
+which is the structural property that suppresses transient false alarms.
+
+### Generate all 6 checkpoints for A/B testing
+
+```bash
+python -m fall_detector.train_all_alarms
+# -> fall_detector/checkpoints/{threshold,hmm2,hmm4_early,hmm4,kalman,cusum}.pt
+```
+
+This trains the backbone **once** and fits all six alarm filters on the same
+risk streams, so every checkpoint shares identical weights -- only the alarm
+decision logic differs. It prints a train-set comparison table (optimistic,
+not held-out) to help you narrow down candidates before testing live:
+
+```bash
+# replay a walk/jog/sitdown clip through each candidate -- look for "did not fire"
+python -m fall_detector.infer fall_detector/checkpoints/kalman.pt data/jog/<clip>.csv
+python -m fall_detector.infer fall_detector/checkpoints/cusum.pt data/sitdown/<clip>.csv
+
+# then run whichever fires least on the Pi with the real buzzer
+python -m fall_detector.live_alarm --checkpoint fall_detector/checkpoints/cusum.pt
+```
+
+Only train one model with `--alarm-mode <mode>` if you want to skip the
+comparison and commit to a single mode (`train_final.py`), or pick `--modes`
+in `train_all_alarms.py` to fit a subset.
+
+### Already have a trained model? Don't retrain -- just refit the alarm
+
+The alarm filter is calibrated on the model's *output* (the risk stream), not
+baked into its weights. If you already ran `train_final.py` (even from an
+older version of this code, before these alarm modes existed), reuse those
+weights instead of retraining from scratch:
+
+```bash
+python -m fall_detector.train_all_alarms --from-checkpoint fall_detector/fall_model.pt
+# only refits the alarm filters -- forward pass per clip, no backprop, seconds not minutes
+
+# or just one mode:
+python -m fall_detector.train_all_alarms --from-checkpoint fall_detector/fall_model.pt --modes cusum
+```
+
+This loads the existing checkpoint's weights + normalizer, re-streams every
+clip through the (unchanged) model, and fits new alarm filter(s) on those
+streams -- the old checkpoint's `--alarm-mode` at training time doesn't
+matter, it gets replaced. Only needs the checkpoint's base fields (weights,
+normalizer, architecture config), so it works on checkpoints saved before the
+`kalman`/`cusum`/`hmm2` modes existed.
+
+---
+
 ## Files
 | File | Purpose |
 |---|---|
@@ -164,10 +234,11 @@ single-tone button beeps) so a fall alarm is unmistakable. It re-arms itself
 | `data.py` | CSV loader, impact detection, token/hazard labels, z-score, stratified folds |
 | `model.py` | `LRUCell`, shared head, GRU/LSTM/TCN/Transformer backbones |
 | `train_final.py` | trains one model on all clips, saves a deployable `.pt` checkpoint |
+| `train_all_alarms.py` | trains once, fits all 6 alarm modes, saves one checkpoint per mode for A/B testing |
 | `infer.py` | `RealTimeFallDetector` — loads a checkpoint, streams samples one at a time |
 | `live_alarm.py` | Pi entrypoint: serial IMU -> `RealTimeFallDetector` -> buzzer alarm |
 | `train.py` | focal-BCE, GroupDRO, hazard + alarm-margin losses, channel dropout, loop |
-| `evaluate.py` | risk streaming, threshold/HMM alarm filters, alarm-level metrics |
+| `evaluate.py` | risk streaming, threshold/hmm2/hmm4/kalman/cusum alarm filters, alarm-level metrics |
 | `run.py` | 5-fold CV loop + CLI |
 
 ## Notes & limitations

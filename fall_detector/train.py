@@ -11,6 +11,7 @@ from typing import Dict, List
 import numpy as np
 import torch
 import torch.nn.functional as F
+from tqdm import tqdm
 
 from .config import Config
 from .data import Clip, Normalizer
@@ -127,7 +128,9 @@ def train_fold(train_clips: List[Clip], norm: Normalizer, cfg: Config,
 
     tc = cfg.train
     model.train()
-    for ep in range(tc.epochs):
+    epoch_iter = tqdm(range(tc.epochs), desc="training", unit="epoch") if verbose \
+        else range(tc.epochs)
+    for ep in epoch_iter:
         opt.zero_grad()
         x = batch.x
         # Feature-channel dropout (training only): zero whole channels.
@@ -166,8 +169,8 @@ def train_fold(train_clips: List[Clip], norm: Normalizer, cfg: Config,
         if cfg.train.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
         opt.step()
-        if verbose and (ep % 20 == 0 or ep == tc.epochs - 1):
-            print(f"  epoch {ep:3d}  loss {loss.item():.4f}")
+        if verbose:
+            epoch_iter.set_postfix(loss=f"{loss.item():.4f}")
 
     model.eval()
     return model
