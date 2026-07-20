@@ -52,11 +52,13 @@ state — exactly how it would run on-device. No fixed window is needed (falls a
 short), but `DataConfig.window_sec > 0` enables a bounded lookback for parity.
 
 ### Step 3 — LRU backbone
-`Linear(10→64) → LN → Dropout → LRUCell(d_state=64 complex) → LN → Dropout →
-Linear(64→1) → sigmoid`. Each of the 64 complex eigenvalues tracks an oscillatory
+`Linear(10→32) → LN → Dropout → LRUCell(d_state=32 complex) → LN → Dropout →
+Linear(32→1) → sigmoid`. Each of the 32 complex eigenvalues tracks an oscillatory
 timescale; magnitudes are parameterised through a double-exponential so the
 recurrence is unconditionally stable. Alternative backbones (`gru`, `lstm`, `tcn`,
-`transformer`) are available for ablation.
+`transformer`) are available for ablation. (`d_model`/`d_state` default to 32,
+not 64 — with only 10 input channels and ~175 clips, 64 was overparameterised
+relative to how few independent clips the model actually sees.)
 
 ### Step 4 — Augmentation (training only)
 Feature-channel dropout `p=0.1`: zero whole input channels each forward pass so
@@ -68,11 +70,21 @@ there are only 10 channels, not 512.)
 Focal-BCE(γ=2)  ×  GroupDRO(η=0.01, groups = activity class)
   + 0.5 · AlarmMarginLoss   (peak pre-impact fall risk > peak ADL risk + margin)
   + 0.3 · HazardLoss        (smooth sigmoid ramp peaking ~0.3 s before impact)
-Adam, lr=1e-3, wd=1e-3, 120 epochs, full-batch.
+Adam, lr=1e-3, wd=1e-3, up to 120 epochs, full-batch.
 ```
 GroupDRO groups by **activity** (fall, walk, standing, …) and upweights the
 hardest activities so the FA gate holds across the diverse ADL set rather than
 just the majority class.
+
+**Early stopping.** A stratified `val_frac` (default 0.15) of the training clips
+is held out purely to monitor per-token val loss; training stops after
+`patience` (default 15) epochs with no improvement (once `min_epochs`, default
+20, have run), and the best-val-loss weights are kept. `run.py`'s CV folds hold
+out this val split from each fold's train set. `train_final.py` (which by design
+trains on *every* clip, so it has no val set of its own) runs a throwaway probe
+pass on an internal split first to pick a non-overfit epoch count, then retrains
+fresh on all clips for exactly that many epochs. Set `TrainConfig.patience = 0`
+to disable and always run the fixed `epochs` count.
 
 ### Step 6 — Alarm filter (default `hmm4_early`)
 The scalar risk stream feeds a 4-state HMM with skip transitions
@@ -120,8 +132,8 @@ python -m fall_detector.run --seed 1 --output fall_detector/results/seed1.json
 | Flag | Default | Description |
 |---|---|---|
 | `--backbone` | `lru` | `lru` \| `gru` \| `lstm` \| `tcn` \| `transformer` |
-| `--d-model` | `64` | hidden / projection width |
-| `--epochs` | `120` | training epochs per fold |
+| `--d-model` | `32` | hidden / projection width |
+| `--epochs` | `120` | max training epochs per fold (early stopping usually stops sooner -- see `TrainConfig.patience`) |
 | `--alarm-mode` | `hmm4_early` | `threshold` \| `hmm2` \| `hmm4_early` \| `hmm4` \| `kalman` \| `cusum` |
 | `--alarm-loss-weight` | `0.5` | alarm-margin loss weight (0 = off) |
 | `--hazard-loss-weight` | `0.3` | hazard ramp loss weight (0 = off) |

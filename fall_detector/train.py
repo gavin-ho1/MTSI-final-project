@@ -6,7 +6,7 @@ dataset is small, ~150 clips), padded to a common length with a mask.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -99,6 +99,32 @@ def _alarm_margin_loss(logits, batch: Batch, margin: float,
     return loss.mean()
 
 
+@dataclass
+class TrainInfo:
+    best_epoch: int          # epoch (0-indexed) the returned weights came from
+    best_val_loss: float     # val loss at best_epoch (nan if no val set was used)
+    stopped_early: bool      # True if patience triggered before cfg.train.epochs
+
+
+@torch.no_grad()
+def _val_loss(model: torch.nn.Module, val_clips: List[Clip], norm: Normalizer,
+             cfg: Config, device: torch.device) -> float:
+    """Held-out per-token loss (main + hazard; no GroupDRO/alarm-margin terms,
+    which need class balance a small val split can't guarantee)."""
+    model.eval()
+    batch = make_batch(val_clips, norm, cfg, device)
+    logits = model(batch.x)
+    m = batch.mask
+    tok = _focal_bce_per_token(logits, batch.y, cfg.train.focal_gamma, cfg.train.use_focal)
+    loss = (tok * m).sum() / m.sum().clamp_min(1)
+    if cfg.train.hazard_loss_weight > 0:
+        risk = torch.sigmoid(logits)
+        hz = ((risk - batch.hazard) ** 2 * m).sum() / m.sum().clamp_min(1)
+        loss = loss + cfg.train.hazard_loss_weight * hz
+    model.train()
+    return float(loss.item())
+
+
 class GroupDRO:
     def __init__(self, groups: List[str], eta: float):
         self.names = sorted(set(groups))
@@ -116,7 +142,9 @@ class GroupDRO:
 
 
 def train_fold(train_clips: List[Clip], norm: Normalizer, cfg: Config,
-               device: torch.device, verbose: bool = False) -> torch.nn.Module:
+               device: torch.device, verbose: bool = False,
+               val_clips: Optional[List[Clip]] = None,
+               ) -> Tuple[torch.nn.Module, TrainInfo]:
     torch.manual_seed(cfg.eval.seed)
     in_dim = train_clips[0].features.shape[1]
     model = build_model(in_dim, cfg.model).to(device)
@@ -127,6 +155,13 @@ def train_fold(train_clips: List[Clip], norm: Normalizer, cfg: Config,
     group_ids = torch.tensor([dro.index[g] for g in batch.groups], device=device)
 
     tc = cfg.train
+    monitor = bool(val_clips) and tc.patience > 0
+    best_val = float("inf")
+    best_state: Optional[Dict[str, torch.Tensor]] = None
+    best_epoch = -1
+    epochs_since_best = 0
+    stopped_early = False
+
     model.train()
     epoch_iter = tqdm(range(tc.epochs), desc="training", unit="epoch") if verbose \
         else range(tc.epochs)
@@ -169,8 +204,31 @@ def train_fold(train_clips: List[Clip], norm: Normalizer, cfg: Config,
         if cfg.train.grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
         opt.step()
-        if verbose:
+
+        if monitor:
+            vloss = _val_loss(model, val_clips, norm, cfg, device)
+            if vloss < best_val - 1e-5:
+                best_val, best_epoch, epochs_since_best = vloss, ep, 0
+                best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            else:
+                epochs_since_best += 1
+            if verbose:
+                epoch_iter.set_postfix(loss=f"{loss.item():.4f}", val=f"{vloss:.4f}",
+                                       best_ep=best_epoch)
+            if ep >= tc.min_epochs and epochs_since_best >= tc.patience:
+                stopped_early = True
+                break
+        elif verbose:
             epoch_iter.set_postfix(loss=f"{loss.item():.4f}")
 
+    if monitor and best_state is not None:
+        model.load_state_dict(best_state)
+        tqdm.write(f"  [train_fold] best val loss {best_val:.4f} @ epoch {best_epoch} "
+                  f"({'early-stopped at epoch ' + str(ep) if stopped_early else f'ran all {tc.epochs} epochs'})")
+    else:
+        best_epoch = tc.epochs - 1
+
     model.eval()
-    return model
+    info = TrainInfo(best_epoch=best_epoch, best_val_loss=best_val if monitor else float("nan"),
+                     stopped_early=stopped_early)
+    return model, info

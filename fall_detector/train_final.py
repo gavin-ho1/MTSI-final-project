@@ -27,7 +27,7 @@ import numpy as np
 import torch
 
 from .config import Config, ModelConfig
-from .data import Clip, Normalizer, fit_normalizer, load_all_clips
+from .data import Clip, Normalizer, fit_normalizer, load_all_clips, split_train_val
 from .evaluate import AlarmFilter, evaluate_clips, stream_risk
 from .model import build_model
 from .train import train_fold
@@ -50,7 +50,26 @@ def train_backbone_and_streams(
               f"| backbone={cfg.model.backbone}")
 
     norm = fit_normalizer(clips, cfg.data.normalize)
-    model = train_fold(clips, norm, cfg, device, verbose=verbose)
+
+    # Deploy uses every clip (no held-out set of its own), so we can't early-stop
+    # against the real model directly. Instead: (1) probe with an internal
+    # train/val split to find a non-overfit epoch count, (2) retrain fresh on
+    # ALL clips for exactly that many epochs, no early stopping (no legitimate
+    # val set left to monitor at that point).
+    if cfg.train.patience > 0 and cfg.train.val_frac > 0:
+        probe_train, probe_val = split_train_val(clips, cfg.train.val_frac, cfg.eval.seed)
+        if verbose:
+            print(f"Probe pass: {len(probe_train)} train / {len(probe_val)} val clips "
+                  f"(val_frac={cfg.train.val_frac}) to pick a non-overfit epoch count...")
+        _, info = train_fold(probe_train, norm, cfg, device, verbose=verbose,
+                             val_clips=probe_val)
+        cfg.train.epochs = info.best_epoch + 1
+        cfg.train.patience = 0
+        if verbose:
+            print(f"Retraining on ALL {len(clips)} clips for {cfg.train.epochs} epochs "
+                  f"(epoch count picked by the probe pass above, patience disabled)")
+
+    model, _ = train_fold(clips, norm, cfg, device, verbose=verbose)
     streams = [stream_risk(model, c, norm, device) for c in clips]
     return model, norm, clips, streams, device
 

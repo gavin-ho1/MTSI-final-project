@@ -214,3 +214,20 @@ def stratified_folds(clips: List[Clip], n_folds: int, seed: int) -> List[np.ndar
     y = np.array([1 if c.is_fall else 0 for c in clips])
     skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
     return [test_idx for _, test_idx in skf.split(np.zeros(len(y)), y)]
+
+
+def split_train_val(clips: List[Clip], val_frac: float,
+                    seed: int) -> Tuple[List[Clip], List[Clip]]:
+    """Stratified (on is_fall) clip-level train/val split, for early stopping.
+
+    val_frac <= 0 returns (clips, []) -- i.e. no held-out monitoring set.
+    """
+    if val_frac <= 0:
+        return clips, []
+    from sklearn.model_selection import train_test_split
+
+    y = [1 if c.is_fall else 0 for c in clips]
+    idx = np.arange(len(clips))
+    train_idx, val_idx = train_test_split(
+        idx, test_size=val_frac, stratify=y, random_state=seed)
+    return [clips[i] for i in train_idx], [clips[i] for i in val_idx]

@@ -17,7 +17,8 @@ import torch
 from tqdm import tqdm
 
 from .config import Config
-from .data import (Clip, fit_normalizer, load_all_clips, stratified_folds)
+from .data import (Clip, fit_normalizer, load_all_clips, split_train_val,
+                   stratified_folds)
 from .evaluate import AlarmFilter, evaluate_clips, stream_risk, summarise
 from .train import train_fold
 
@@ -60,7 +61,9 @@ def run_cv(cfg: Config, verbose: bool = True):
         test_clips = [clips[i] for i in test_idx]
 
         norm = fit_normalizer(train_clips, cfg.data.normalize)
-        model = train_fold(train_clips, norm, cfg, device, verbose=False)
+        inner_train, inner_val = split_train_val(train_clips, cfg.train.val_frac, cfg.eval.seed)
+        model, _ = train_fold(inner_train, norm, cfg, device, verbose=False,
+                              val_clips=inner_val)
 
         # Calibrate the alarm filter on the train fold (clip-disjoint from test).
         alarm = AlarmFilter(cfg=cfg, mode=cfg.alarm.mode,
@@ -95,7 +98,7 @@ def main():
     ap.add_argument("--data-root", default="data")
     ap.add_argument("--backbone", default="lru",
                     choices=["lru", "gru", "lstm", "tcn", "transformer"])
-    ap.add_argument("--d-model", type=int, default=64)
+    ap.add_argument("--d-model", type=int, default=Config().model.d_model)
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--alarm-mode", default="hmm4_early",
                     choices=["threshold", "hmm2", "hmm4_early", "hmm4", "kalman", "cusum"])

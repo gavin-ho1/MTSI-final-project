@@ -64,8 +64,8 @@ class DataConfig:
 @dataclass
 class ModelConfig:
     backbone: str = "lru"          # lru | gru | tcn | lstm | transformer
-    d_model: int = 64              # hidden / projection width
-    d_state: int = 64              # LRU complex state size (== d_model by default)
+    d_model: int = 32              # hidden / projection width
+    d_state: int = 32              # LRU complex state size (== d_model by default)
     dropout: float = 0.2
     # Feature-channel dropout (training only): zero whole input channels.
     # 10 channels is small, so a lighter rate than SOTERIA's 0.2 on 512-d.
@@ -91,6 +91,15 @@ class TrainConfig:
     hazard_tau: float = 0.3        # seconds-before-impact where hazard target = 0.5
     hazard_k: float = 6.0          # steepness of the hazard sigmoid (per second)
     grad_clip: float = 1.0
+
+    # Early stopping: hold out val_frac of the training clips (stratified on
+    # is_fall) to monitor per-token validation loss during training. Stop once
+    # `patience` consecutive epochs pass with no improvement (after min_epochs
+    # have run) and restore the best-val-loss weights. Set patience=0 to
+    # disable (train the fixed `epochs` count with no held-out monitoring).
+    val_frac: float = 0.15
+    patience: int = 15
+    min_epochs: int = 20
 
 
 @dataclass
