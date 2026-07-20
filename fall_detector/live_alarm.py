@@ -98,12 +98,31 @@ def main():
                         help="seconds of sustained calm risk before the alarm "
                              "filter's internal state resets, preventing "
                              "long-session drift (0 disables)")
+    parser.add_argument("--alarm-mode", default=None,
+                        choices=["threshold", "hmm2", "hmm4_early", "hmm4", "kalman", "cusum"],
+                        help="override the checkpoint's calibrated alarm filter "
+                             "(default: use whatever train_final.py calibrated). "
+                             "Use 'threshold' with --threshold/--persistence for a "
+                             "simple, directly-tunable raw-risk cutoff")
+    parser.add_argument("--threshold", type=float, default=None,
+                        help="raw risk cutoff to fire on -- overrides the "
+                             "checkpoint's calibrated threshold (used by "
+                             "--alarm-mode threshold or kalman)")
+    parser.add_argument("--persistence", type=int, default=None,
+                        help="consecutive above-threshold samples required to "
+                             "fire -- overrides the checkpoint's calibrated value")
     args = parser.parse_args()
 
     print(f"Loading fall detector from {args.checkpoint}...")
     detector = RealTimeFallDetector(args.checkpoint,
                                     calm_risk_threshold=args.calm_risk_threshold,
-                                    idle_reset_sec=args.idle_reset_sec)
+                                    idle_reset_sec=args.idle_reset_sec,
+                                    alarm_mode=args.alarm_mode,
+                                    threshold=args.threshold,
+                                    persistence=args.persistence)
+    if args.alarm_mode or args.threshold is not None or args.persistence is not None:
+        print(f"  alarm override: mode={detector.alarm_mode} "
+              f"threshold={detector.threshold:.3f} persistence={detector.persistence}")
 
     setup_buzzer()
 

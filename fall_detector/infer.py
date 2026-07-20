@@ -31,7 +31,9 @@ from .model import build_model
 
 class RealTimeFallDetector:
     def __init__(self, checkpoint_path: str, device: str = "cpu",
-                 calm_risk_threshold: float = 0.3, idle_reset_sec: float = 8.0):
+                 calm_risk_threshold: float = 0.3, idle_reset_sec: float = 8.0,
+                 alarm_mode: Optional[str] = None, threshold: Optional[float] = None,
+                 persistence: Optional[int] = None):
         """calm_risk_threshold / idle_reset_sec: offline evaluation always scores
         each ~20-40s clip with FRESH alarm state (CUSUM accumulator at 0, Kalman
         estimate reset, HMM belief at baseline). Live, the alarm state otherwise
@@ -44,6 +46,14 @@ class RealTimeFallDetector:
         window is untouched. Set idle_reset_sec<=0 to disable (old behaviour).
         Tune calm_risk_threshold by watching the live risk= values this prints
         during ordinary activity and setting it comfortably below that range.
+
+        alarm_mode / threshold / persistence: override the alarm filter baked
+        into the checkpoint at training time. Leave any of them None to keep
+        the checkpoint's calibrated value for that field. Pass
+        alarm_mode="threshold" with your own `threshold` (fire when raw risk
+        >= threshold) and `persistence` (consecutive samples required) to get
+        a simple, directly-tunable firing rule instead of the checkpoint's
+        calibrated HMM/kalman/cusum filter.
         """
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
         self.device = torch.device(device)
@@ -60,9 +70,9 @@ class RealTimeFallDetector:
         self.window = int(ckpt.get("window_tokens") or 150) or 150
 
         a = ckpt["alarm"]
-        self.alarm_mode = a["mode"]
-        self.threshold = float(a["threshold"])
-        self.persistence = int(a["persistence"])
+        self.alarm_mode = alarm_mode if alarm_mode is not None else a["mode"]
+        self.threshold = float(threshold) if threshold is not None else float(a["threshold"])
+        self.persistence = int(persistence) if persistence is not None else int(a["persistence"])
         self.mu = None if a["mu"] is None else np.asarray(a["mu"], dtype=np.float64)
         self.sigma = None if a["sigma"] is None else np.asarray(a["sigma"], dtype=np.float64)
         self.trans = None if a["trans"] is None else np.asarray(a["trans"], dtype=np.float64)
@@ -189,12 +199,17 @@ class RealTimeFallDetector:
 # CLI demo: replay a recorded CSV and report the first alarm vs the impact.
 # ----------------------------------------------------------------------------
 
-def _demo(checkpoint: str, csv_path: str) -> None:
+def _demo(checkpoint: str, csv_path: str, alarm_mode: Optional[str] = None,
+         threshold: Optional[float] = None, persistence: Optional[int] = None) -> None:
     import csv as _csv
 
     from .config import ACCEL_COLUMNS
 
-    det = RealTimeFallDetector(checkpoint)
+    det = RealTimeFallDetector(checkpoint, alarm_mode=alarm_mode, threshold=threshold,
+                               persistence=persistence)
+    if alarm_mode or threshold is not None or persistence is not None:
+        print(f"  alarm override: mode={det.alarm_mode} threshold={det.threshold:.3f} "
+              f"persistence={det.persistence}")
     with open(csv_path, newline="") as fh:
         rows = list(_csv.DictReader(fh))
 
@@ -219,9 +234,18 @@ def _demo(checkpoint: str, csv_path: str) -> None:
 
 
 if __name__ == "__main__":
-    import sys
+    import argparse
 
-    if len(sys.argv) != 3:
-        print("usage: python -m fall_detector.infer <checkpoint.pt> <clip.csv>")
-        sys.exit(1)
-    _demo(sys.argv[1], sys.argv[2])
+    ap = argparse.ArgumentParser(description="Replay a recorded CSV through a checkpoint")
+    ap.add_argument("checkpoint")
+    ap.add_argument("csv_path")
+    ap.add_argument("--alarm-mode", default=None,
+                    choices=["threshold", "hmm2", "hmm4_early", "hmm4", "kalman", "cusum"],
+                    help="override the checkpoint's calibrated alarm filter")
+    ap.add_argument("--threshold", type=float, default=None,
+                    help="raw risk cutoff to fire on (used by --alarm-mode threshold/kalman)")
+    ap.add_argument("--persistence", type=int, default=None,
+                    help="consecutive above-threshold samples required to fire")
+    args = ap.parse_args()
+    _demo(args.checkpoint, args.csv_path, alarm_mode=args.alarm_mode,
+         threshold=args.threshold, persistence=args.persistence)
