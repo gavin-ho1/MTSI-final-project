@@ -1,0 +1,156 @@
+# Streaming Pre-Impact Fall Alarm Detector
+
+A causal streaming alarm that fires **before impact** when a fall is happening,
+using only IMU samples that have arrived so far (no lookahead). Built on the
+`data/` recordings logged by `merged_log_IMU.py` — 50 fall clips vs ~100 ADL
+clips (walk, standing, jog, sitdown, getup, stairs, elevator, run, dance).
+
+This is the [SOTERIA](../) streaming seizure-alarm architecture ported from
+frozen 512-d pose embeddings to raw 10-channel wearable IMU. The clinical framing
+is the same: **it is not a clip classifier — it is a real-time alarm**, evaluated
+on whether it fires early enough and how often it false-alarms on normal activity.
+
+```
+run:   python -m fall_detector.run
+```
+
+---
+
+## Problem mapping (SOTERIA → falls)
+
+| SOTERIA (seizure) | This work (falls) |
+|---|---|
+| 512-d frozen STCNN pose embeddings | 10 raw IMU channels: `ax ay az gx gy gz roll pitch yaw tilt` |
+| TCS vs FOS clips | fall vs ADL (activities of daily living) |
+| Seizure onset time | **impact** = peak \|acceleration\| (labelled near the `toggle→True` mark) |
+| Patient-disjoint 10-fold CV | stratified 5-fold CV over clips (no subject IDs in this dataset) |
+| 15 Hz, 20 s window / 24 tokens | ~10 Hz, whole-clip causal streaming (falls are ~2–4 s) |
+| L2-normalise per token | **per-channel z-score** (L2-norm would erase the impact magnitude) |
+| Fire *before* tonic phase | Fire *before* impact (deploy a protector mid-fall) |
+
+### Why "before impact" is achievable from IMU
+
+A real fall has a stereotyped acceleration signature: a brief **free-fall dip**
+(|a| → ~0 g during the descent) immediately followed by the **impact spike**.
+The dip precedes impact by ~0.2–0.5 s, so there is a genuine pre-impact window to
+fire in. The hazard target and the pre-impact detection metric are both anchored
+to the impact token so the model is rewarded for firing *during the descent*, not
+at the spike.
+
+---
+
+## Architecture
+
+### Step 1 — Features (per token)
+10 raw IMU channels, **z-scored per channel** using train-fold statistics only.
+No PCA (only 10 dims), no kinematic deltas — the accelerometer already carries
+the free-fall/impact structure directly.
+
+### Step 2 — Causal streaming
+The LRU is recurrent, so it streams the whole clip token-by-token carrying hidden
+state — exactly how it would run on-device. No fixed window is needed (falls are
+short), but `DataConfig.window_sec > 0` enables a bounded lookback for parity.
+
+### Step 3 — LRU backbone
+`Linear(10→64) → LN → Dropout → LRUCell(d_state=64 complex) → LN → Dropout →
+Linear(64→1) → sigmoid`. Each of the 64 complex eigenvalues tracks an oscillatory
+timescale; magnitudes are parameterised through a double-exponential so the
+recurrence is unconditionally stable. Alternative backbones (`gru`, `lstm`, `tcn`,
+`transformer`) are available for ablation.
+
+### Step 4 — Augmentation (training only)
+Feature-channel dropout `p=0.1`: zero whole input channels each forward pass so
+the projection can't over-rely on one axis. (Lighter than SOTERIA's 0.2 because
+there are only 10 channels, not 512.)
+
+### Step 5 — Training objective
+```
+Focal-BCE(γ=2)  ×  GroupDRO(η=0.01, groups = activity class)
+  + 0.5 · AlarmMarginLoss   (peak pre-impact fall risk > peak ADL risk + margin)
+  + 0.3 · HazardLoss        (smooth sigmoid ramp peaking ~0.3 s before impact)
+Adam, lr=1e-3, wd=1e-3, 120 epochs, full-batch.
+```
+GroupDRO groups by **activity** (fall, walk, standing, …) and upweights the
+hardest activities so the FA gate holds across the diverse ADL set rather than
+just the majority class.
+
+### Step 6 — Alarm filter (default `hmm4_early`)
+The scalar risk stream feeds a 4-state HMM with skip transitions
+(`baseline → prodrome → preonset → impact`). Gaussian emissions are fit on the
+train fold by supervised hard windows (robust at ~40 fall clips/fold); the firing
+threshold is calibrated on the train fold to maximise F1. The alarm fires when
+`P(preonset) + P(impact) > h` — including the pre-impact state is what gives the
+early lead. `--alarm-mode threshold` (raw risk + persistence) and `hmm4` (impact
+state only, more conservative) are the alternatives.
+
+All calibration (normaliser stats, HMM emissions, thresholds) is fit on the
+**train fold only**, disjoint from the test fold.
+
+---
+
+## Metrics (alarm-level, not classification)
+
+| Metric | Meaning |
+|---|---|
+| **Fall detection rate** | fraction of fall clips where the alarm fired |
+| **Pre-impact rate** | fraction where it fired **at or before impact** (the deployment-relevant number) |
+| **ADL false-alarm rate** | fraction of ADL clips where it fired |
+| **FA / hour** | false alarms per hour of ADL footage (operator/wearer burden) |
+| **Median lead** | seconds before impact the alarm fires (positive = earlier) |
+| **ROC/PR-AUC** | on peak per-clip risk, for a classification-style sanity check |
+
+---
+
+## Usage
+
+```bash
+pip install -r requirements.txt          # torch, numpy, scikit-learn
+
+python -m fall_detector.run              # full 5-fold CV, default config
+python -m fall_detector.run --smoke      # 2 folds, few epochs (quick check)
+
+# Ablations
+python -m fall_detector.run --backbone gru
+python -m fall_detector.run --alarm-mode threshold
+python -m fall_detector.run --hazard-loss-weight 0 --alarm-loss-weight 0   # bare
+python -m fall_detector.run --seed 1 --output fall_detector/results/seed1.json
+```
+
+### CLI reference
+| Flag | Default | Description |
+|---|---|---|
+| `--backbone` | `lru` | `lru` \| `gru` \| `lstm` \| `tcn` \| `transformer` |
+| `--d-model` | `64` | hidden / projection width |
+| `--epochs` | `120` | training epochs per fold |
+| `--alarm-mode` | `hmm4_early` | `threshold` \| `hmm4_early` \| `hmm4` |
+| `--alarm-loss-weight` | `0.5` | alarm-margin loss weight (0 = off) |
+| `--hazard-loss-weight` | `0.3` | hazard ramp loss weight (0 = off) |
+| `--folds` | `5` | CV folds |
+| `--seed` | `0` | random seed |
+| `--smoke` | — | quick 2-fold run |
+
+---
+
+## Files
+| File | Purpose |
+|---|---|
+| `config.py` | all hyperparameters (`DataConfig`, `ModelConfig`, `TrainConfig`, `AlarmConfig`, `EvalConfig`) |
+| `data.py` | CSV loader, impact detection, token/hazard labels, z-score, stratified folds |
+| `model.py` | `LRUCell`, shared head, GRU/LSTM/TCN/Transformer backbones |
+| `train.py` | focal-BCE, GroupDRO, hazard + alarm-margin losses, channel dropout, loop |
+| `evaluate.py` | risk streaming, threshold/HMM alarm filters, alarm-level metrics |
+| `run.py` | 5-fold CV loop + CLI |
+
+## Notes & limitations
+- **Onset labelling.** The impact is located as peak \|a\|; the `toggle` button is
+  released slightly late (see project README), so peak-acceleration is a more
+  precise anchor than the toggle for lead-time measurement.
+- **No subject IDs.** Splits are clip-stratified, not subject-disjoint. If you
+  record multiple wearers, add a subject column and switch to grouped CV to avoid
+  optimistic leakage.
+- **Small data.** ~50 falls / ~100 ADL. Report multiple seeds before trusting
+  small deltas; the HMM uses a robust supervised emission fit rather than
+  unsupervised Baum-Welch (which is unreliable at this sample size).
+- **Class balance.** ADL is dominated by walk/standing; GroupDRO mitigates this
+  but adding more varied near-fall negatives (sitting hard, jumping) would most
+  improve the false-alarm rate.

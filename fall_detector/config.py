@@ -1,0 +1,125 @@
+"""All hyperparameters for the streaming fall detector, as dataclasses.
+
+Ported from SOTERIA (streaming pre-ictal seizure alarm) to IMU fall detection.
+The defaults here are the "best-guess" configuration; nothing needs flags to run
+`run.py`. See README.md for the mapping between the two problems.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import List
+
+
+# The raw signal channels we read out of each IMU CSV row and feed to the model.
+# (time / dt / loopFreq / toggle are metadata, not model inputs.)
+FEATURE_COLUMNS: List[str] = [
+    "ax", "ay", "az",      # accelerometer (g)
+    "gx", "gy", "gz",      # gyroscope (deg/s)
+    "roll", "pitch", "yaw",  # fused orientation (deg)
+    "tilt",                # tilt from vertical (deg)
+]
+
+# Accelerometer columns, used to locate the impact (peak |a|) and the free-fall dip.
+ACCEL_COLUMNS: List[str] = ["ax", "ay", "az"]
+
+# Directory name under data/ that holds the positive (fall) class. Everything
+# else under data/ is treated as ADL (negative).
+FALL_CLASS_DIR = "fall"
+
+
+@dataclass
+class DataConfig:
+    data_root: str = "data"
+    feature_columns: List[str] = field(default_factory=lambda: list(FEATURE_COLUMNS))
+    fall_class_dir: str = FALL_CLASS_DIR
+
+    # Effective logging rate is ~10 Hz. We estimate it per-clip from timestamps,
+    # but fall back to this when a clip is too short to estimate.
+    default_fs: float = 10.0
+
+    # Pre-impact descent window (seconds). Tokens from (impact - preimpact_sec)
+    # up to the impact are the region we WANT the alarm to fire in. Fall tokens
+    # before this are labelled 0 (the wearer still looks like an ADL there);
+    # tokens from here to end of clip are labelled 1.
+    preimpact_sec: float = 0.5
+
+    # Standardisation: z-score each channel using train-fold statistics.
+    # (SOTERIA L2-normalised per token; that erases the impact magnitude, which
+    # is exactly the fall signal, so we do NOT do that here.)
+    normalize: str = "zscore"  # "zscore" | "none"
+
+    # Causal windowing. The LRU is recurrent so it can stream a full clip, but a
+    # bounded lookback keeps deployment memory/latency fixed. window_sec <= 0
+    # means "stream the entire clip" (default).
+    window_sec: float = 0.0
+
+    # Cap on tokens per clip. Long ADL clips (walk/standing can be >1000 tokens)
+    # are truncated to their LAST max_tokens tokens (causal, most-recent context)
+    # so the padded batch length stays bounded. Falls are ~40 tokens, unaffected.
+    # 0 disables the cap.
+    max_tokens: int = 400
+
+
+@dataclass
+class ModelConfig:
+    backbone: str = "lru"          # lru | gru | tcn | lstm | transformer
+    d_model: int = 64              # hidden / projection width
+    d_state: int = 64              # LRU complex state size (== d_model by default)
+    dropout: float = 0.2
+    # Feature-channel dropout (training only): zero whole input channels.
+    # 10 channels is small, so a lighter rate than SOTERIA's 0.2 on 512-d.
+    feat_channel_drop_p: float = 0.1
+    tcn_kernel: int = 3
+    tcn_layers: int = 4
+    transformer_heads: int = 4
+    transformer_layers: int = 2
+
+
+@dataclass
+class TrainConfig:
+    epochs: int = 120
+    lr: float = 1e-3
+    weight_decay: float = 1e-3
+    focal_gamma: float = 2.0
+    use_focal: bool = True
+    use_group_dro: bool = True
+    group_dro_eta: float = 0.01
+    alarm_loss_weight: float = 0.5
+    alarm_margin: float = 1.0      # logit space
+    hazard_loss_weight: float = 0.3
+    hazard_tau: float = 0.3        # seconds-before-impact where hazard target = 0.5
+    hazard_k: float = 6.0          # steepness of the hazard sigmoid (per second)
+    grad_clip: float = 1.0
+
+
+@dataclass
+class AlarmConfig:
+    # threshold | hmm4_early | hmm4 : streaming decision filter over the risk stream.
+    mode: str = "hmm4_early"
+    # Persistence for the raw-threshold alarm: require this many consecutive
+    # tokens above threshold before firing (debounces single-sample spikes).
+    persistence: int = 2
+    # HMM stay probabilities for states 0..2 (state 3 = impact is absorbing).
+    hmm_stay: List[float] = field(default_factory=lambda: [0.90, 0.70, 0.70])
+    hmm_skip: bool = True          # allow skip transitions (relax strict chain)
+    # Fire when P(preonset)+P(impact) exceeds this (hmm4_early) / P(impact) (hmm4).
+    hmm_fire_h: float = 0.5
+    # Threshold policy for calibrating the firing threshold on the train fold.
+    threshold_policy: str = "f1"   # f1 | youden | fa_budget
+    fa_budget: float = 0.15        # target ADL false-alarm rate for fa_budget policy
+
+
+@dataclass
+class EvalConfig:
+    n_folds: int = 5
+    seed: int = 0
+
+
+@dataclass
+class Config:
+    data: DataConfig = field(default_factory=DataConfig)
+    model: ModelConfig = field(default_factory=ModelConfig)
+    train: TrainConfig = field(default_factory=TrainConfig)
+    alarm: AlarmConfig = field(default_factory=AlarmConfig)
+    eval: EvalConfig = field(default_factory=EvalConfig)

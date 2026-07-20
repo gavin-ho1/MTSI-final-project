@@ -1,0 +1,13 @@
+{
+  "roc_auc": 1.0,
+  "pr_auc": 1.0,
+  "det_rate": 1.0,
+  "preimpact_rate": 1.0,
+  "adl_fa_rate": 0.03,
+  "bacc": 0.985,
+  "f1": 0.9847715736040609,
+  "median_lead": 0.40799999237060547,
+  "fa_per_hour": 4.557640822841153,
+  "n_fall": 50,
+  "n_adl": 100
+}
