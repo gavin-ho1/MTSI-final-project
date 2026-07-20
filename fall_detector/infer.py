@@ -30,7 +30,21 @@ from .model import build_model
 
 
 class RealTimeFallDetector:
-    def __init__(self, checkpoint_path: str, device: str = "cpu"):
+    def __init__(self, checkpoint_path: str, device: str = "cpu",
+                 calm_risk_threshold: float = 0.3, idle_reset_sec: float = 8.0):
+        """calm_risk_threshold / idle_reset_sec: offline evaluation always scores
+        each ~20-40s clip with FRESH alarm state (CUSUM accumulator at 0, Kalman
+        estimate reset, HMM belief at baseline). Live, the alarm state otherwise
+        persists for the entire wear session unless an alarm fires, which lets
+        state (especially CUSUM's accumulator) drift upward across unrelated
+        activities over a long session and eventually false-fire from session
+        length alone. When raw risk stays below `calm_risk_threshold` for
+        `idle_reset_sec` seconds, the alarm DECISION state is reset back to
+        baseline (mirroring "start of a new clip") -- the model's own feature
+        window is untouched. Set idle_reset_sec<=0 to disable (old behaviour).
+        Tune calm_risk_threshold by watching the live risk= values this prints
+        during ordinary activity and setting it comfortably below that range.
+        """
         ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
         self.device = torch.device(device)
 
@@ -60,11 +74,31 @@ class RealTimeFallDetector:
         self.cusum_mu0 = float(a.get("cusum_mu0", 0.0) or 0.0)
         self.cusum_k = float(a.get("cusum_k", 0.0) or 0.0)
 
+        # Idle-based alarm-state reset (see __init__ docstring). The calm check
+        # uses a short moving average of risk, not the raw per-sample value --
+        # a single noisy sample ticking above threshold would otherwise reset
+        # the consecutive-calm counter and could prevent it from ever reaching
+        # idle_reset_tokens at all.
+        default_fs = float(ckpt.get("default_fs") or 10.0)
+        self.calm_risk_threshold = calm_risk_threshold
+        self.idle_reset_tokens = (max(1, int(round(idle_reset_sec * default_fs)))
+                                  if idle_reset_sec > 0 else 0)
+        self._smooth_window = max(1, int(round(0.5 * default_fs)))  # ~0.5s smoothing
+
         self.reset()
 
     def reset(self) -> None:
         """Clear buffers/alarm state. Call after a fired event before reuse."""
         self._buf: deque = deque(maxlen=self.window)
+        self._risk_smooth_buf: deque = deque(maxlen=self._smooth_window)
+        self._calm_run = 0                              # consecutive calm samples
+        self._reset_alarm_state()
+        self.fired = False                              # latched once an alarm fires
+
+    def _reset_alarm_state(self) -> None:
+        """Reset only the alarm DECISION state (CUSUM/Kalman/HMM), not the
+        feature buffer or the `fired` latch. Used both by reset() and by the
+        idle-based periodic reset during a long live session."""
         self._run = 0                                  # threshold/kalman persistence counter
         self._cusum_s = 0.0                             # CUSUM accumulator
         self._kalman_x: Optional[float] = None          # Kalman filtered estimate
@@ -73,7 +107,6 @@ class RealTimeFallDetector:
             n = len(self.mu)
             self._alpha = np.zeros(n)
             self._alpha[0] = 1.0                        # HMM forward state
-        self.fired = False                              # latched once an alarm fires
 
     # ------------------------------------------------------------------
     @torch.no_grad()
@@ -125,15 +158,31 @@ class RealTimeFallDetector:
         return bool(fire_prob > self.h)
 
     def update(self, sample: Dict[str, float]) -> Dict[str, object]:
-        """Process one IMU sample. Returns risk, whether it fired this step, and
-        whether an alarm has fired since the last reset (latched)."""
+        """Process one IMU sample. Returns risk, whether it fired this step,
+        whether an alarm has fired since the last reset (latched), and whether
+        this step triggered an idle-based alarm-state reset (see __init__)."""
         x = np.array([float(sample[c]) for c in self.feature_columns], np.float32)
         x_norm = (x - self.mean) / self.std
         risk = self._risk_step(x_norm)
+
+        idle_reset = False
+        if self.idle_reset_tokens:
+            self._risk_smooth_buf.append(risk)
+            smoothed = sum(self._risk_smooth_buf) / len(self._risk_smooth_buf)
+            if smoothed < self.calm_risk_threshold:
+                self._calm_run += 1
+                if self._calm_run >= self.idle_reset_tokens:
+                    self._reset_alarm_state()
+                    self._calm_run = 0
+                    idle_reset = True
+            else:
+                self._calm_run = 0
+
         fired_now = self._alarm_step(risk)
         if fired_now:
             self.fired = True
-        return {"risk": risk, "fired_now": fired_now, "fired": self.fired}
+        return {"risk": risk, "fired_now": fired_now, "fired": self.fired,
+                "idle_reset": idle_reset}
 
 
 # ----------------------------------------------------------------------------

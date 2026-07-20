@@ -90,10 +90,20 @@ def main():
                         help="path to a checkpoint produced by train_final.py")
     parser.add_argument("--port", default=SERIAL_PORT)
     parser.add_argument("--baud", type=int, default=BAUD_RATE)
+    parser.add_argument("--calm-risk-threshold", type=float, default=0.3,
+                        help="raw risk below this counts as 'calm' for the idle "
+                             "alarm-state reset (watch the printed risk= values "
+                             "during normal activity to tune this)")
+    parser.add_argument("--idle-reset-sec", type=float, default=8.0,
+                        help="seconds of sustained calm risk before the alarm "
+                             "filter's internal state resets, preventing "
+                             "long-session drift (0 disables)")
     args = parser.parse_args()
 
     print(f"Loading fall detector from {args.checkpoint}...")
-    detector = RealTimeFallDetector(args.checkpoint)
+    detector = RealTimeFallDetector(args.checkpoint,
+                                    calm_risk_threshold=args.calm_risk_threshold,
+                                    idle_reset_sec=args.idle_reset_sec)
 
     setup_buzzer()
 
@@ -115,12 +125,24 @@ def main():
                 continue
 
             data = parse_line(raw_line)
-            if not data or "ax" not in data:
+            if not data or not all(c in data for c in detector.feature_columns):
                 print(raw_line)
                 continue
 
-            out = detector.update(data)
-            print(f"risk={out['risk']:.3f}" + ("  <-- FIRED" if out["fired_now"] else ""))
+            try:
+                out = detector.update(data)
+            except (KeyError, ValueError) as e:
+                # A single garbled serial line (dropped bytes, USB noise) should
+                # never kill an unattended safety loop -- skip it and keep going.
+                print(f"[warn] skipping malformed sample: {e}")
+                continue
+
+            msg = f"risk={out['risk']:.3f}"
+            if out.get("idle_reset"):
+                msg += "  [idle reset]"
+            if out["fired_now"]:
+                msg += "  <-- FIRED"
+            print(msg)
 
             if out["fired_now"]:
                 sound_alarm()
