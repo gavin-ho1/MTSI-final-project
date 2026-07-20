@@ -80,6 +80,31 @@ class LRUCell(nn.Module):
         y = 2.0 * torch.einsum("ds,bts->btd", C_c, h).real  # (B, T, d_model)
         return y + u * self.D                            # skip connection
 
+    # ------------------------------------------------------------------
+    # Incremental (streaming) interface: O(1) per step, vs. forward()'s
+    # O(T^2) full-sequence scan. Mathematically identical -- forward() just
+    # unrolls the same recurrence h_t = a*h_{t-1} + B*u_t as one masked
+    # power-matrix contraction so training can batch over T in parallel; at
+    # inference there's no T to parallelise over, so carry h_t directly.
+    def init_state(self, batch_size: int, device) -> torch.Tensor:
+        return torch.zeros(batch_size, self.d_state, dtype=torch.complex64, device=device)
+
+    def step(self, u_t: torch.Tensor, h_prev: torch.Tensor):
+        # u_t: (B, d_model), h_prev: (B, d_state) complex -> (y_t: (B, d_model), h_t)
+        r = torch.exp(-torch.exp(self.nu_log))
+        theta = torch.exp(self.theta_log)
+        a = torch.complex(r * torch.cos(theta), r * torch.sin(theta))  # (S,)
+        gamma = torch.sqrt((1.0 - r**2).clamp_min(1e-4))
+
+        B_c = torch.complex(self.B_re, self.B_im)
+        C_c = torch.complex(self.C_re, self.C_im)
+        uc = u_t.to(B_c.dtype)
+        bu = torch.einsum("sd,bd->bs", B_c, uc) * gamma   # (B, S)
+
+        h_t = h_prev * a.unsqueeze(0) + bu                # (B, S) complex
+        y_t = 2.0 * torch.einsum("ds,bs->bd", C_c, h_t).real + u_t * self.D
+        return y_t, h_t
+
 
 class _Head(nn.Module):
     """Shared input projection + output head around a backbone module."""
@@ -99,6 +124,23 @@ class _Head(nn.Module):
         h = self.backbone(h)
         h = self.drop_out(self.norm_out(h))
         return self.out(h).squeeze(-1)                   # (B, T) logits
+
+    # ------------------------------------------------------------------
+    # Incremental (streaming) interface -- only available when the backbone
+    # supports it (lru, gru, lstm). TCN/transformer have no cheap O(1) step
+    # form and are left out; callers should fall back to windowed forward().
+    def supports_incremental(self) -> bool:
+        return hasattr(self.backbone, "step") and hasattr(self.backbone, "init_state")
+
+    def init_state(self, batch_size: int, device) -> object:
+        return self.backbone.init_state(batch_size, device)
+
+    def step(self, x_t: torch.Tensor, state: object):
+        # x_t: (B, in_dim) raw features at the newest timestep only.
+        h = self.drop_in(self.norm_in(self.in_proj(x_t)))
+        h, state = self.backbone.step(h, state)
+        h = self.drop_out(self.norm_out(h))
+        return self.out(h).squeeze(-1), state             # (B,) logit, new state
 
 
 class _CausalTCN(nn.Module):
@@ -144,9 +186,20 @@ class _RNNWrap(nn.Module):
     def __init__(self, rnn):
         super().__init__()
         self.rnn = rnn
+        self.is_lstm = isinstance(rnn, nn.LSTM)
 
     def forward(self, x):
         return self.rnn(x)[0]
+
+    # GRU/LSTM are natively O(1)-per-step recurrent; just feed one step at a
+    # time with the carried hidden state instead of the whole window.
+    def init_state(self, batch_size: int, device):
+        h0 = torch.zeros(self.rnn.num_layers, batch_size, self.rnn.hidden_size, device=device)
+        return (h0, torch.zeros_like(h0)) if self.is_lstm else h0
+
+    def step(self, u_t: torch.Tensor, state):
+        y, state = self.rnn(u_t.unsqueeze(1), state)      # u_t: (B, d_model) -> (B, 1, d_model)
+        return y.squeeze(1), state
 
 
 def build_model(in_dim: int, cfg: ModelConfig) -> nn.Module:

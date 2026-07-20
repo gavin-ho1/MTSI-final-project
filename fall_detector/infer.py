@@ -1,9 +1,20 @@
 """Real-time streaming fall inference from a checkpoint made by train_final.py.
 
 Deployment model: feed the detector one IMU sample at a time (as they arrive off
-the serial port). It maintains a rolling window of recent samples for the causal
-backbone and an incremental alarm state, and returns a risk + fire decision each
-step in O(window) time — fast enough for the ~10 Hz Pi loop.
+the serial port). For recurrent backbones (lru/gru/lstm -- the default and only
+ones train_final.py deploys), it carries the backbone's hidden state forward
+and does a true O(1)-per-step incremental update: no window buffer, no
+recompute over past samples. This is mathematically identical to a full
+forward() pass over the whole history (see model.py's LRUCell.step /
+_RNNWrap.step) but avoids the O(T^2) (LRU) / O(T) (GRU/LSTM) cost of
+re-scanning a growing buffer on every sample, which was the actual cause of
+inference falling behind real time on slower hardware (looks like "risk stops
+printing," not a memory issue -- CPU time per sample exceeding the ~100ms
+budget at 10Hz once the old fixed window filled up).
+
+TCN/transformer backbones have no cheap incremental form, so they fall back to
+the old windowed-recompute path (bounded by `window_tokens` from the
+checkpoint) -- they're ablation-only backbones, not what gets deployed.
 
     from fall_detector.infer import RealTimeFallDetector
     det = RealTimeFallDetector("fall_detector/fall_model.pt")
@@ -42,8 +53,10 @@ class RealTimeFallDetector:
         activities over a long session and eventually false-fire from session
         length alone. When raw risk stays below `calm_risk_threshold` for
         `idle_reset_sec` seconds, the alarm DECISION state is reset back to
-        baseline (mirroring "start of a new clip") -- the model's own feature
-        window is untouched. Set idle_reset_sec<=0 to disable (old behaviour).
+        baseline (mirroring "start of a new clip") -- the model's own hidden
+        state is untouched (the LRU/GRU/LSTM recurrence is stable and decays
+        old information on its own; nothing to reset). Set idle_reset_sec<=0
+        to disable (old behaviour).
         Tune calm_risk_threshold by watching the live risk= values this prints
         during ordinary activity and setting it comfortably below that range.
 
@@ -66,8 +79,16 @@ class RealTimeFallDetector:
         self.feature_columns = ckpt["feature_columns"]
         self.mean = np.asarray(ckpt["normalizer"]["mean"], dtype=np.float32)
         self.std = np.asarray(ckpt["normalizer"]["std"], dtype=np.float32)
-        # Rolling window length: fall back to a sane default if the cap was off.
-        self.window = int(ckpt.get("window_tokens") or 150) or 150
+
+        # Prefer true O(1) incremental stepping (lru/gru/lstm). Only backbones
+        # without a cheap incremental form (tcn/transformer) fall back to
+        # recomputing over a bounded rolling window every step.
+        self.incremental = self.model.supports_incremental()
+        if not self.incremental:
+            # Rolling window length: fall back to a sane default if the cap was off.
+            self.window = int(ckpt.get("window_tokens") or 150) or 150
+        print(f"[RealTimeFallDetector] backbone={mcfg.backbone} "
+              f"mode={'incremental O(1)/step' if self.incremental else f'windowed (last {self.window} samples)'}")
 
         a = ckpt["alarm"]
         self.alarm_mode = alarm_mode if alarm_mode is not None else a["mode"]
@@ -98,8 +119,12 @@ class RealTimeFallDetector:
         self.reset()
 
     def reset(self) -> None:
-        """Clear buffers/alarm state. Call after a fired event before reuse."""
-        self._buf: deque = deque(maxlen=self.window)
+        """Clear model/buffer state and alarm state. Call after a fired event
+        before reuse (or to start a fresh episode)."""
+        if self.incremental:
+            self._state = self.model.init_state(1, self.device)
+        else:
+            self._buf: deque = deque(maxlen=self.window)
         self._risk_smooth_buf: deque = deque(maxlen=self._smooth_window)
         self._calm_run = 0                              # consecutive calm samples
         self._reset_alarm_state()
@@ -121,6 +146,13 @@ class RealTimeFallDetector:
     # ------------------------------------------------------------------
     @torch.no_grad()
     def _risk_step(self, x_norm: np.ndarray) -> float:
+        if self.incremental:
+            xt = torch.from_numpy(x_norm[None]).to(self.device)   # (1, C)
+            logit, self._state = self.model.step(xt, self._state)
+            return float(torch.sigmoid(logit)[0])
+
+        # Fallback (tcn/transformer): no O(1) step form, recompute over a
+        # bounded rolling window every sample.
         self._buf.append(x_norm)
         arr = np.stack(self._buf, axis=0)[None]        # (1, L, C)
         xt = torch.from_numpy(arr).to(self.device)
