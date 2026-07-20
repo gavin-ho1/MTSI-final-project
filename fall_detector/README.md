@@ -131,12 +131,41 @@ python -m fall_detector.run --seed 1 --output fall_detector/results/seed1.json
 
 ---
 
+## Deployment: train once, run live on the Pi
+
+`run.py` is for cross-validation (5 throwaway models, used only to estimate
+performance). To get one deployable model:
+
+```bash
+# 1. Train on ALL clips and save a self-contained checkpoint
+#    (weights + z-score normalizer + calibrated alarm filter, all in one .pt)
+python -m fall_detector.train_final --out fall_detector/fall_model.pt
+
+# 2. Replay a recorded CSV through the checkpoint to sanity-check it
+python -m fall_detector.infer fall_detector/fall_model.pt data/fall/back/imu_log_....csv
+
+# 3. On the Raspberry Pi: stream the Arduino serial IMU feed through the
+#    checkpoint and buzz the buzzer the moment the alarm fires
+python -m fall_detector.live_alarm --checkpoint fall_detector/fall_model.pt
+```
+
+`live_alarm.py` reuses the exact buzzer wiring/PWM pattern from
+`merged_log_IMU.py` (`GPIO.PWM` on `BUZZER_PIN=23`, `ChangeFrequency` +
+`start(50)` + `stop()`), but sounds a distinct low/high siren warble (not the
+single-tone button beeps) so a fall alarm is unmistakable. It re-arms itself
+(`detector.reset()`) after each firing so it keeps watching for the next event.
+
+---
+
 ## Files
 | File | Purpose |
 |---|---|
 | `config.py` | all hyperparameters (`DataConfig`, `ModelConfig`, `TrainConfig`, `AlarmConfig`, `EvalConfig`) |
 | `data.py` | CSV loader, impact detection, token/hazard labels, z-score, stratified folds |
 | `model.py` | `LRUCell`, shared head, GRU/LSTM/TCN/Transformer backbones |
+| `train_final.py` | trains one model on all clips, saves a deployable `.pt` checkpoint |
+| `infer.py` | `RealTimeFallDetector` — loads a checkpoint, streams samples one at a time |
+| `live_alarm.py` | Pi entrypoint: serial IMU -> `RealTimeFallDetector` -> buzzer alarm |
 | `train.py` | focal-BCE, GroupDRO, hazard + alarm-margin losses, channel dropout, loop |
 | `evaluate.py` | risk streaming, threshold/HMM alarm filters, alarm-level metrics |
 | `run.py` | 5-fold CV loop + CLI |

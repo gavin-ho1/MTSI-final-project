@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Real-time fall alarm: reads the Arduino IMU serial stream on the Raspberry Pi,
+runs it through a trained fall_detector checkpoint, and buzzes the buzzer the
+moment the alarm fires (before impact).
+
+Buzzer wiring/behavior is copied from merged_log_IMU.py so it matches the rest
+of the project's hardware setup (same pin, same PWM pattern).
+
+Expects serial lines like:
+time : 12345,dt : 0.0201,ax : 0.012,ay : -0.987,az : 0.045,...
+
+Setup on the Pi (one-time):
+    pip3 install pyserial RPi.GPIO torch numpy scikit-learn
+    sudo usermod -a -G dialout $USER     # then log out/in (or reboot) for this to take effect
+
+Find the Arduino's port first with:
+    ls /dev/tty* | grep -E "ACM|USB"
+
+Run with:
+    python3 -m fall_detector.live_alarm --checkpoint fall_detector/fall_model.pt
+Stop with Ctrl+C.
+"""
+
+import argparse
+import sys
+import time
+
+import RPi.GPIO as GPIO
+import serial
+
+from .infer import RealTimeFallDetector
+
+SERIAL_PORT = "/dev/ttyACM0"   # change if `ls /dev/tty*` shows a different name
+BAUD_RATE = 115200
+BUZZER_PIN = 23          # same pin as merged_log_IMU.py
+
+# Alarm tone: low-high siren warble, distinct from the button beeps in
+# merged_log_IMU.py (which use single beeps at START/STOP/TOGGLE_FREQ).
+ALARM_LOW_FREQ = 600
+ALARM_HIGH_FREQ = 1200
+ALARM_BEEP_DURATION = 0.15   # seconds per tone
+ALARM_REPEATS = 8            # number of low/high cycles per fired event
+
+_buzzer_pwm = None
+
+
+def _beep(freq, duration=0.3):
+    """Buzzes once at the given frequency (same pattern as merged_log_IMU.py)."""
+    _buzzer_pwm.ChangeFrequency(freq)
+    _buzzer_pwm.start(50)
+    time.sleep(duration)
+    _buzzer_pwm.stop()
+
+
+def sound_alarm():
+    """Sustained siren warble so a fall alarm is unmistakable from a normal beep."""
+    print("[ALARM] fall detected -- buzzing")
+    for _ in range(ALARM_REPEATS):
+        _beep(ALARM_LOW_FREQ, ALARM_BEEP_DURATION)
+        _beep(ALARM_HIGH_FREQ, ALARM_BEEP_DURATION)
+
+
+def setup_buzzer():
+    global _buzzer_pwm
+    GPIO.setmode(GPIO.BCM)
+    GPIO.setup(BUZZER_PIN, GPIO.OUT)
+    _buzzer_pwm = GPIO.PWM(BUZZER_PIN, ALARM_LOW_FREQ)
+
+
+def parse_line(line):
+    """Turns 'key : value,key2 : value2' into a dict of key -> value (float when possible)."""
+    result = {}
+    for field in line.split(","):
+        if ":" not in field:
+            continue
+        key, value = field.split(":", 1)
+        key = key.strip()
+        value = value.strip()
+        try:
+            value = float(value)
+        except ValueError:
+            pass
+        result[key] = value
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Live streaming fall alarm")
+    parser.add_argument("--checkpoint", default="fall_detector/fall_model.pt",
+                        help="path to a checkpoint produced by train_final.py")
+    parser.add_argument("--port", default=SERIAL_PORT)
+    parser.add_argument("--baud", type=int, default=BAUD_RATE)
+    args = parser.parse_args()
+
+    print(f"Loading fall detector from {args.checkpoint}...")
+    detector = RealTimeFallDetector(args.checkpoint)
+
+    setup_buzzer()
+
+    try:
+        ser = serial.Serial(args.port, args.baud, timeout=2)
+    except serial.SerialException as e:
+        print(f"Could not open {args.port}: {e}")
+        print("Check the port name with: ls /dev/tty* | grep -E 'ACM|USB'")
+        GPIO.cleanup()
+        sys.exit(1)
+
+    print(f"Connected to {args.port} at {args.baud} baud. Watching for falls...")
+    time.sleep(2)  # let the Arduino finish its reset/boot after the port opens
+
+    try:
+        while True:
+            raw_line = ser.readline().decode("utf-8", errors="ignore").strip()
+            if not raw_line:
+                continue
+
+            data = parse_line(raw_line)
+            if not data or "ax" not in data:
+                print(raw_line)
+                continue
+
+            out = detector.update(data)
+            print(f"risk={out['risk']:.3f}" + ("  <-- FIRED" if out["fired_now"] else ""))
+
+            if out["fired_now"]:
+                sound_alarm()
+                detector.reset()   # re-arm for the next event
+
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        ser.close()
+        GPIO.cleanup()
+
+
+if __name__ == "__main__":
+    main()
