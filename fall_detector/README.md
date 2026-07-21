@@ -174,6 +174,9 @@ python -m fall_detector.infer fall_detector/fall_model.pt data/fall/back/imu_log
 python -m fall_detector.live_alarm --checkpoint fall_detector/fall_model.pt
 ```
 
+(See the root `README.md` for the full train → sanity-check → live-test
+workflow and threshold-tuning notes.)
+
 `live_alarm.py` reuses the exact buzzer wiring/PWM pattern from
 `merged_log_IMU.py` (`GPIO.PWM` on `BUZZER_PIN=23`, `ChangeFrequency` +
 `start(50)` + `stop()`), but sounds a distinct low/high siren warble (not the
