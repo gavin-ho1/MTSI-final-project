@@ -99,6 +99,13 @@ def load_backbone_and_streams(
         cfg.data.max_tokens = ckpt["window_tokens"]
     if ckpt.get("default_fs"):
         cfg.data.default_fs = ckpt["default_fs"]
+    # Checkpoints from before engineered_features existed don't have the key --
+    # they were trained on raw channels only, so default to False, not the
+    # DataConfig default (True), or clip loading would add 4 extra columns
+    # the reused model's in_proj/normalizer were never trained on.
+    cfg.data.use_engineered_features = bool(ckpt.get("engineered_features", False))
+    if ckpt.get("energy_window_sec"):
+        cfg.data.energy_window_sec = ckpt["energy_window_sec"]
 
     model = build_model(ckpt["in_dim"], cfg.model).to(device)
     model.load_state_dict(ckpt["model_state"])
@@ -119,7 +126,7 @@ def package_checkpoint(model: torch.nn.Module, norm: Normalizer, clips: List[Cli
                        cfg: Config, alarm: AlarmFilter) -> dict:
     """Bundle model + normalizer + a fitted AlarmFilter into a deployable dict."""
     return {
-        "format_version": 1,
+        "format_version": 2,
         "model_state": model.state_dict(),
         "model_config": asdict(cfg.model),
         "in_dim": clips[0].features.shape[1],
@@ -127,6 +134,11 @@ def package_checkpoint(model: torch.nn.Module, norm: Normalizer, clips: List[Cli
         "normalizer": {"mean": norm.mean, "std": norm.std},
         "window_tokens": cfg.data.max_tokens,
         "default_fs": cfg.data.default_fs,
+        # engineered_features/energy_window_sec: absent (or False) on
+        # checkpoints made before this was added -- infer.py treats that as
+        # "raw channels only", matching how that checkpoint was trained.
+        "engineered_features": bool(cfg.data.use_engineered_features),
+        "energy_window_sec": cfg.data.energy_window_sec,
         "alarm": {
             "mode": alarm.mode,
             "threshold": alarm.threshold,
@@ -170,6 +182,9 @@ def main():
     ap.add_argument("--alarm-mode", default="hmm4_early",
                     choices=["threshold", "hmm2", "hmm4_early", "hmm4", "kalman", "cusum"])
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--engineered-features", action="store_true",
+                    help="enable accel_mag/gyro_mag/jerk/energy channels "
+                         "(off by default -- see README)")
     args = ap.parse_args()
 
     cfg = Config()
@@ -178,6 +193,8 @@ def main():
     cfg.train.epochs = args.epochs
     cfg.alarm.mode = args.alarm_mode
     cfg.eval.seed = args.seed
+    if args.engineered_features:
+        cfg.data.use_engineered_features = True
 
     ckpt = build_checkpoint(cfg)
     torch.save(ckpt, args.out)

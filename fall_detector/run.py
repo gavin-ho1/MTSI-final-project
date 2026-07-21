@@ -35,6 +35,8 @@ def build_config(args) -> Config:
     cfg.alarm.mode = args.alarm_mode
     cfg.eval.n_folds = args.folds
     cfg.eval.seed = args.seed
+    if args.engineered_features:
+        cfg.data.use_engineered_features = True
     if args.smoke:
         cfg.train.epochs = min(cfg.train.epochs, 15)
         cfg.eval.n_folds = 2
@@ -106,6 +108,10 @@ def main():
     ap.add_argument("--hazard-loss-weight", type=float, default=0.3)
     ap.add_argument("--folds", type=int, default=5)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--engineered-features", action="store_true",
+                    help="enable accel_mag/gyro_mag/jerk/energy channels "
+                         "(off by default -- CV showed no ROC-AUC gain and "
+                         "worse alarm-level metrics on this dataset, see README)")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--output", default=None, help="write summary JSON here")
     args = ap.parse_args()

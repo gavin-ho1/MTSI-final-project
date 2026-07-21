@@ -36,7 +36,8 @@ from typing import Dict, Optional
 import numpy as np
 import torch
 
-from .config import ModelConfig
+from .config import ACCEL_COLUMNS, GYRO_COLUMNS, ModelConfig
+from .kinematics import EngineeredFeatureStreamer
 from .model import build_model
 
 
@@ -79,6 +80,16 @@ class RealTimeFallDetector:
         self.feature_columns = ckpt["feature_columns"]
         self.mean = np.asarray(ckpt["normalizer"]["mean"], dtype=np.float32)
         self.std = np.asarray(ckpt["normalizer"]["std"], dtype=np.float32)
+        default_fs = float(ckpt.get("default_fs") or 10.0)
+
+        # Engineered channels (accel_mag/gyro_mag/jerk/energy, see kinematics.py)
+        # appended after feature_columns, if this checkpoint was trained with
+        # them. Absent/False on older checkpoints -- raw channels only, as
+        # actually trained.
+        self.use_engineered = bool(ckpt.get("engineered_features", False))
+        if self.use_engineered:
+            energy_window_sec = float(ckpt.get("energy_window_sec") or 0.4)
+            self._kin = EngineeredFeatureStreamer(default_fs, energy_window_sec)
 
         # Prefer true O(1) incremental stepping (lru/gru/lstm). Only backbones
         # without a cheap incremental form (tcn/transformer) fall back to
@@ -110,7 +121,6 @@ class RealTimeFallDetector:
         # a single noisy sample ticking above threshold would otherwise reset
         # the consecutive-calm counter and could prevent it from ever reaching
         # idle_reset_tokens at all.
-        default_fs = float(ckpt.get("default_fs") or 10.0)
         self.calm_risk_threshold = calm_risk_threshold
         self.idle_reset_tokens = (max(1, int(round(idle_reset_sec * default_fs)))
                                   if idle_reset_sec > 0 else 0)
@@ -125,6 +135,8 @@ class RealTimeFallDetector:
             self._state = self.model.init_state(1, self.device)
         else:
             self._buf: deque = deque(maxlen=self.window)
+        if self.use_engineered:
+            self._kin.reset()
         self._risk_smooth_buf: deque = deque(maxlen=self._smooth_window)
         self._calm_run = 0                              # consecutive calm samples
         self._reset_alarm_state()
@@ -204,6 +216,11 @@ class RealTimeFallDetector:
         whether an alarm has fired since the last reset (latched), and whether
         this step triggered an idle-based alarm-state reset (see __init__)."""
         x = np.array([float(sample[c]) for c in self.feature_columns], np.float32)
+        if self.use_engineered:
+            ax, ay, az = (float(sample[c]) for c in ACCEL_COLUMNS)
+            gx, gy, gz = (float(sample[c]) for c in GYRO_COLUMNS)
+            eng = self._kin.step(ax, ay, az, gx, gy, gz)
+            x = np.concatenate([x, eng])
         x_norm = (x - self.mean) / self.std
         risk = self._risk_step(x_norm)
 

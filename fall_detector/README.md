@@ -43,8 +43,21 @@ at the spike.
 
 ### Step 1 — Features (per token)
 10 raw IMU channels, **z-scored per channel** using train-fold statistics only.
-No PCA (only 10 dims), no kinematic deltas — the accelerometer already carries
-the free-fall/impact structure directly.
+No PCA (only 10 dims).
+
+`kinematics.py` can append 4 engineered channels (`accel_mag`, `gyro_mag`,
+`accel_jerk`, a causal rolling-RMS `accel_energy`) computed identically offline
+(`data.py`) and in live streaming (`infer.py` -- verified byte-identical).
+Motivation: the LRU recurrence is linear (see `model.py`), so it can't
+synthesise a magnitude or derivative from the raw axes on its own. Tested via
+CV (`DataConfig.use_engineered_features`, `run.py --no-engineered-features`)
+and currently **off by default**: ROC-AUC was identical with/without (0.99808
+both -- no discriminative gain) and decision-level metrics got worse (ADL FA
+rate ~4x under `hmm4_early`; pre-impact rate 86%->70% and lead ->0.0s under
+`threshold`). Rotation-invariant features like `|a|` mainly pay off across
+varied sensor mounting/orientation, and this dataset is effectively one
+subject/one mounting setup (no subject IDs, two recording dates) -- worth
+retrying once there's more diverse data.
 
 ### Step 2 — Causal streaming
 The LRU is recurrent, so it streams the whole clip token-by-token carrying hidden

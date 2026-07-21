@@ -22,6 +22,7 @@ FEATURE_COLUMNS: List[str] = [
 
 # Accelerometer columns, used to locate the impact (peak |a|) and the free-fall dip.
 ACCEL_COLUMNS: List[str] = ["ax", "ay", "az"]
+GYRO_COLUMNS: List[str] = ["gx", "gy", "gz"]
 
 # Directory name under data/ that holds the positive (fall) class. Everything
 # else under data/ is treated as ADL (negative).
@@ -59,6 +60,25 @@ class DataConfig:
     # so the padded batch length stays bounded. Falls are ~40 tokens, unaffected.
     # 0 disables the cap.
     max_tokens: int = 400
+
+    # Engineered kinematic channels appended after feature_columns (see
+    # kinematics.py): accel magnitude, gyro magnitude, accel jerk, and a
+    # causal rolling-RMS "energy" of accel magnitude. The LRU backbone's
+    # recurrence is linear (see model.py), so it can't synthesise a magnitude
+    # or derivative from the raw axes on its own -- these hand it directly.
+    # Computed identically offline (data.py, at load time) and online
+    # (infer.py, streaming) from the same raw ax/ay/az/gx/gy/gz.
+    #
+    # Default OFF: CV showed identical ROC-AUC with/without (0.99808 both --
+    # no discriminative gain) and worse decision-relevant metrics (ADL FA rate
+    # ~4x under hmm4_early; pre-impact rate 86%->70% and median lead ->0.0s
+    # under threshold mode). Rotation-invariant features like |a| mainly pay
+    # off across varied sensor mounting/orientation, which this small,
+    # effectively single-setup dataset doesn't exercise yet -- worth
+    # revisiting once there's more diverse (multi-person/multi-mounting) data.
+    use_engineered_features: bool = False
+    # Trailing window (seconds) for the rolling-RMS accel_energy feature.
+    energy_window_sec: float = 0.4
 
 
 @dataclass

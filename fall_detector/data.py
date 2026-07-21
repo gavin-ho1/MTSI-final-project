@@ -28,6 +28,7 @@ import numpy as np
 from tqdm import tqdm
 
 from .config import ACCEL_COLUMNS, Config, DataConfig
+from .kinematics import compute_engineered_offline
 
 
 @dataclass
@@ -127,6 +128,14 @@ def load_clip(path: str, activity: str, cfg: DataConfig) -> Clip:
 
     accel = np.stack([cols[c] for c in ACCEL_COLUMNS], axis=1)
     accel_mag = np.linalg.norm(accel, axis=1).astype(np.float32)
+
+    if cfg.use_engineered_features:
+        # Computed over the FULL clip (true t=0) before any truncation below,
+        # so jerk/energy at the kept tail already reflect real history --
+        # matching what a live stream would see, not a cold restart.
+        eng = compute_engineered_offline(cols, accel_mag, fs, cfg.energy_window_sec)
+        eng = np.nan_to_num(eng, nan=0.0)
+        feats = np.concatenate([feats, eng], axis=1)
 
     is_fall = activity == cfg.fall_class_dir
     onset_idx = int(np.argmax(toggle)) if toggle.any() else None
