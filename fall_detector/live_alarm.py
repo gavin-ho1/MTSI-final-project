@@ -28,7 +28,22 @@ import time
 import RPi.GPIO as GPIO
 import serial
 
-from .infer import RealTimeFallDetector
+# .classical and .infer are imported lazily, only once we know which one this
+# checkpoint actually needs (see _is_classical_checkpoint below) -- .infer
+# pulls in torch, and torch + xgboost loaded in the same process crashes
+# (SIGSEGV), a known class of OpenMP-runtime conflict between the two
+# libraries on this machine. Importing unconditionally at the top would load
+# torch even for a pure classical (RandomForest/XGBoost) run.
+
+
+def _is_classical_checkpoint(path: str) -> bool:
+    # By file extension, not by attempting to load-and-inspect: classical
+    # (RandomForest/XGBoost) checkpoints are saved with joblib, neural ones
+    # with torch.save -- loading a checkpoint with the wrong library's
+    # unpickler isn't just "will raise an exception", confirmed directly that
+    # torch's pickler segfaults (SIGSEGV) on an XGBoost Booster, so this has
+    # to be decided before either loader ever touches the file.
+    return path.endswith(".joblib")
 
 SERIAL_PORT = "/dev/ttyACM0"   # change if `ls /dev/tty*` shows a different name
 BAUD_RATE = 115200
@@ -114,12 +129,24 @@ def main():
     args = parser.parse_args()
 
     print(f"Loading fall detector from {args.checkpoint}...")
-    detector = RealTimeFallDetector(args.checkpoint,
-                                    calm_risk_threshold=args.calm_risk_threshold,
-                                    idle_reset_sec=args.idle_reset_sec,
-                                    alarm_mode=args.alarm_mode,
-                                    threshold=args.threshold,
-                                    persistence=args.persistence)
+    if _is_classical_checkpoint(args.checkpoint):
+        from .classical import ClassicalFallDetector
+        detector = ClassicalFallDetector(args.checkpoint,
+                                         alarm_mode=args.alarm_mode,
+                                         threshold=args.threshold,
+                                         persistence=args.persistence)
+        # ClassicalFallDetector doesn't have the idle-reset mechanism (that's a
+        # neural-checkpoint-only feature so far) -- flag it once if requested.
+        if args.idle_reset_sec != parser.get_default("idle_reset_sec"):
+            print("  note: --idle-reset-sec has no effect on classical checkpoints")
+    else:
+        from .infer import RealTimeFallDetector
+        detector = RealTimeFallDetector(args.checkpoint,
+                                        calm_risk_threshold=args.calm_risk_threshold,
+                                        idle_reset_sec=args.idle_reset_sec,
+                                        alarm_mode=args.alarm_mode,
+                                        threshold=args.threshold,
+                                        persistence=args.persistence)
     if args.alarm_mode or args.threshold is not None or args.persistence is not None:
         print(f"  alarm override: mode={detector.alarm_mode} "
               f"threshold={detector.threshold:.3f} persistence={detector.persistence}")

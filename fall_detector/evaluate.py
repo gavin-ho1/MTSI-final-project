@@ -20,22 +20,29 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 
 from .config import Config
 from .data import Clip, Normalizer
+
+# torch is imported lazily, inside stream_risk, not at module level: this file
+# is also imported by classical.py (RandomForest/XGBoost), and importing torch
+# into the same process as xgboost crashes (SIGSEGV) on this machine -- a
+# known class of OpenMP-runtime conflict between the two libraries. Nothing
+# else in this module needs torch, so keeping the import local means a
+# classical-only process never loads it at all.
 
 
 # ----------------------------------------------------------------------------
 # Risk streaming
 # ----------------------------------------------------------------------------
 
-@torch.no_grad()
-def stream_risk(model: torch.nn.Module, clip: Clip, norm: Normalizer,
-                device: torch.device) -> np.ndarray:
-    x = norm.apply(clip.features)[None]                  # (1, T, C)
-    xt = torch.from_numpy(x).to(device)
-    risk = torch.sigmoid(model(xt))[0].cpu().numpy()     # (T,)
+def stream_risk(model: "torch.nn.Module", clip: Clip, norm: Normalizer,
+                device: "torch.device") -> np.ndarray:
+    import torch
+    with torch.no_grad():
+        x = norm.apply(clip.features)[None]              # (1, T, C)
+        xt = torch.from_numpy(x).to(device)
+        risk = torch.sigmoid(model(xt))[0].cpu().numpy()  # (T,)
     return risk
 
 
