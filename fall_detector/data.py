@@ -247,27 +247,43 @@ def fit_normalizer(clips: List[Clip], mode: str) -> Normalizer:
 # Splits: stratified k-fold over clips (fall vs ADL preserved in each fold)
 # ----------------------------------------------------------------------------
 
+def _clip_group(c: Clip) -> str:
+    """Groups sibling chunks from the same source recording together (see
+    _chunk_clip, which tags each chunk's path as '{original_path}#[a:b]').
+    Un-chunked clips are each their own group."""
+    return c.path.split("#[")[0]
+
+
 def stratified_folds(clips: List[Clip], n_folds: int, seed: int) -> List[np.ndarray]:
-    """Return a list of test-index arrays, one per fold, stratified on is_fall."""
-    from sklearn.model_selection import StratifiedKFold
+    """Return a list of test-index arrays, one per fold, stratified on
+    is_fall. Grouped by source recording (StratifiedGroupKFold) so that
+    overlapping chunks from the same original clip (see _chunk_clip) never
+    split across the train/test boundary -- otherwise a test-fold chunk can
+    share up to (window-stride) raw samples with a sibling chunk in the train
+    fold, which inflates CV without reflecting real generalization."""
+    from sklearn.model_selection import StratifiedGroupKFold
 
     y = np.array([1 if c.is_fall else 0 for c in clips])
-    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
-    return [test_idx for _, test_idx in skf.split(np.zeros(len(y)), y)]
+    groups = np.array([_clip_group(c) for c in clips])
+    skf = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    return [test_idx for _, test_idx in skf.split(np.zeros(len(y)), y, groups)]
 
 
 def split_train_val(clips: List[Clip], val_frac: float,
                     seed: int) -> Tuple[List[Clip], List[Clip]]:
     """Stratified (on is_fall) clip-level train/val split, for early stopping.
+    Grouped by source recording (see stratified_folds) so sibling chunks from
+    the same clip can't leak across the train/val boundary either.
 
     val_frac <= 0 returns (clips, []) -- i.e. no held-out monitoring set.
     """
     if val_frac <= 0:
         return clips, []
-    from sklearn.model_selection import train_test_split
+    from sklearn.model_selection import StratifiedGroupKFold
 
-    y = [1 if c.is_fall else 0 for c in clips]
-    idx = np.arange(len(clips))
-    train_idx, val_idx = train_test_split(
-        idx, test_size=val_frac, stratify=y, random_state=seed)
+    y = np.array([1 if c.is_fall else 0 for c in clips])
+    groups = np.array([_clip_group(c) for c in clips])
+    n_splits = max(2, round(1.0 / val_frac))
+    skf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    train_idx, val_idx = next(iter(skf.split(np.zeros(len(y)), y, groups)))
     return [clips[i] for i in train_idx], [clips[i] for i in val_idx]

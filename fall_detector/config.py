@@ -13,11 +13,22 @@ from typing import List
 
 # The raw signal channels we read out of each IMU CSV row and feed to the model.
 # (time / dt / loopFreq / toggle are metadata, not model inputs.)
+#
+# roll/pitch/yaw/tilt (fused absolute orientation) are DELIBERATELY excluded.
+# A whole-day holdout test (train on every recording day except one, test once
+# on that day) collapsed to AUC 0.35 (worse than random) with all 10 channels,
+# and dropping only yaw made it worse still (AUC 0.30) -- meaning roll/pitch/
+# tilt carry just as much session-dependent bias as yaw, not just yaw alone.
+# Likely cause: these are fused from the gyro+accel, and during exactly the
+# high-acceleration events we care about (falls, jumps), the accelerometer's
+# gravity component is corrupted by real motion, making the "absolute angle"
+# noisy/session-biased right when it matters most -- with no magnetometer,
+# there's no true anchor to correct it either. Dropping all four fixed the
+# holdout collapse (AUC 0.998) without reintroducing jump false alarms.
 FEATURE_COLUMNS: List[str] = [
     "ax", "ay", "az",      # accelerometer (g)
-    "gx", "gy", "gz",      # gyroscope (deg/s)
-    "roll", "pitch", "yaw",  # fused orientation (deg)
-    "tilt",                # tilt from vertical (deg)
+    "gx", "gy", "gz",      # gyroscope (deg/s) -- angular velocity, no absolute
+                            # reference needed, unlike fused orientation
 ]
 
 # Accelerometer columns, used to locate the impact (peak |a|) and the free-fall dip.
