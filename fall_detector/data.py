@@ -142,7 +142,10 @@ def load_clip(path: str, activity: str, cfg: DataConfig) -> Clip:
 
     # Cap length: keep the LAST max_tokens tokens (most-recent, causal). Falls
     # are short and untouched; this only trims very long ADL recordings.
-    if cfg.max_tokens and feats.shape[0] > cfg.max_tokens:
+    # Skipped for ADL clips when chunking is enabled -- load_all_clips needs
+    # the FULL clip to slice into multiple overlapping windows instead.
+    chunking = cfg.chunk_window_tokens and not is_fall
+    if (not chunking) and cfg.max_tokens and feats.shape[0] > cfg.max_tokens:
         start = feats.shape[0] - cfg.max_tokens
         feats = feats[start:]
         accel_mag = accel_mag[start:]
@@ -180,12 +183,40 @@ def load_all_clips(cfg: DataConfig) -> List[Clip]:
     clips: List[Clip] = []
     for path, activity in tqdm(tasks, desc="loading clips", unit="clip"):
         try:
-            clips.append(load_clip(path, activity, cfg))
+            c = load_clip(path, activity, cfg)
         except ValueError:
             continue  # skip empty/corrupt files
+        if cfg.chunk_window_tokens and not c.is_fall and c.n_tokens > cfg.chunk_window_tokens:
+            clips.extend(_chunk_clip(c, cfg.chunk_window_tokens, cfg.chunk_stride_tokens))
+        else:
+            clips.append(c)
     if not clips:
         raise RuntimeError(f"no CSV clips found under {cfg.data_root}")
     return clips
+
+
+def _chunk_clip(c: Clip, window: int, stride: int) -> List[Clip]:
+    """Split a long ADL clip into overlapping `window`-token windows, `stride`
+    tokens apart, last window right-aligned to the clip's end (so the most
+    recent data is always included). Each chunk is itself a valid causal ADL
+    clip -- is_fall=False, no positive region -- giving the model many
+    different alignments into one continuous recording instead of a single
+    tail crop."""
+    stride = max(1, stride)
+    n = c.n_tokens
+    starts = list(range(0, n - window + 1, stride))
+    if not starts or starts[-1] != n - window:
+        starts.append(n - window)
+    chunks = []
+    for start in starts:
+        end = start + window
+        chunks.append(Clip(
+            path=f"{c.path}#[{start}:{end}]", activity=c.activity, is_fall=False,
+            features=c.features[start:end], accel_mag=c.accel_mag[start:end],
+            times=(c.times[start:end] - c.times[start]).astype(np.float32),
+            fs=c.fs, impact_idx=-1, descent_idx=window, onset_idx=None,
+        ))
+    return chunks
 
 
 # ----------------------------------------------------------------------------

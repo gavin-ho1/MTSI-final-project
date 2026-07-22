@@ -205,7 +205,8 @@ class _RNNWrap(nn.Module):
 def build_model(in_dim: int, cfg: ModelConfig) -> nn.Module:
     b = cfg.backbone
     if b == "lru":
-        backbone: nn.Module = LRUCell(cfg.d_model, cfg.d_state)
+        backbone: nn.Module = LRUCell(cfg.d_model, cfg.d_state,
+                                      r_min=cfg.lru_r_min, r_max=cfg.lru_r_max)
     elif b == "gru":
         backbone = _RNNWrap(nn.GRU(cfg.d_model, cfg.d_model, batch_first=True))
     elif b == "lstm":

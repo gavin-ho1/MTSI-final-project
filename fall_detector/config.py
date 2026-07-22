@@ -80,6 +80,18 @@ class DataConfig:
     # Trailing window (seconds) for the rolling-RMS accel_energy feature.
     energy_window_sec: float = 0.4
 
+    # ADL sliding-window chunking: replace the old "keep only the LAST
+    # max_tokens tokens" single crop with MULTIPLE overlapping windows per
+    # long ADL clip, so training sees many different alignments into a
+    # continuous activity (matching what continuous live deployment sees),
+    # not just the tail. 0 disables (falls back to the single max_tokens tail
+    # crop). Only applied to ADL clips -- fall clips are already short
+    # (median ~37 tokens) and naturally well-aligned to the fall event, so
+    # chunking them risks diluting the positive region with mostly-baseline
+    # crops instead of adding useful diversity.
+    chunk_window_tokens: int = 0
+    chunk_stride_tokens: int = 0
+
 
 @dataclass
 class ModelConfig:
@@ -94,6 +106,16 @@ class ModelConfig:
     tcn_layers: int = 4
     transformer_heads: int = 4
     transformer_layers: int = 2
+
+    # LRU eigenvalue magnitude bounds (r = exp(-exp(nu_log)) in [r_min, r_max)).
+    # These only shape the INIT distribution -- gradients can still move r
+    # anywhere in [0,1) during training, this just bounds the search space.
+    # Effective memory (e-folding time) at magnitude r is -1/ln(r) samples:
+    #   r=0.99 -> ~100 samples (~10s @10Hz)   [default -- long memory allowed]
+    #   r=0.90 -> ~10 samples  (~1s @10Hz)
+    #   r=0.82 -> ~5 samples   (~0.5s @10Hz)
+    lru_r_min: float = 0.0
+    lru_r_max: float = 0.99
 
 
 @dataclass
