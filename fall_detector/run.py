@@ -37,6 +37,8 @@ def build_config(args) -> Config:
     cfg.eval.seed = args.seed
     if args.engineered_features:
         cfg.data.use_engineered_features = True
+    cfg.data.chunk_window_tokens = args.chunk_window_tokens
+    cfg.data.chunk_stride_tokens = args.chunk_stride_tokens
     if args.smoke:
         cfg.train.epochs = min(cfg.train.epochs, 15)
         cfg.eval.n_folds = 2
@@ -99,7 +101,7 @@ def main():
     ap = argparse.ArgumentParser(description="Streaming fall detector (SOTERIA port)")
     ap.add_argument("--data-root", default="data")
     ap.add_argument("--backbone", default="lru",
-                    choices=["lru", "gru", "lstm", "tcn", "transformer"])
+                    choices=["lru", "gru", "lstm", "tcn", "cnn_lstm", "transformer"])
     ap.add_argument("--d-model", type=int, default=Config().model.d_model)
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--alarm-mode", default="hmm4_early",
@@ -112,6 +114,13 @@ def main():
                     help="enable accel_mag/gyro_mag/jerk/energy channels "
                          "(off by default -- CV showed no ROC-AUC gain and "
                          "worse alarm-level metrics on this dataset, see README)")
+    ap.add_argument("--chunk-window-tokens", type=int, default=0,
+                    help="split long ADL clips into overlapping windows of this "
+                         "many tokens instead of one tail crop (0 disables). "
+                         "Consistently improved every backbone/dim tested -- see README")
+    ap.add_argument("--chunk-stride-tokens", type=int, default=0,
+                    help="stride between chunked windows (only used if "
+                         "--chunk-window-tokens > 0)")
     ap.add_argument("--smoke", action="store_true")
     ap.add_argument("--output", default=None, help="write summary JSON here")
     args = ap.parse_args()

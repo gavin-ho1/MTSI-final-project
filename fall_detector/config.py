@@ -95,7 +95,7 @@ class DataConfig:
 
 @dataclass
 class ModelConfig:
-    backbone: str = "lru"          # lru | gru | tcn | lstm | transformer
+    backbone: str = "lru"          # lru | gru | tcn | lstm | cnn_lstm | transformer
     d_model: int = 32              # hidden / projection width
     d_state: int = 32              # LRU complex state size (== d_model by default)
     dropout: float = 0.2
@@ -106,6 +106,10 @@ class ModelConfig:
     tcn_layers: int = 4
     transformer_heads: int = 4
     transformer_layers: int = 2
+    # cnn_lstm backbone only: layer count for its (shallower) causal CNN
+    # frontend -- the LSTM backend handles longer-range dependencies, so this
+    # doesn't need as much dilated depth as the standalone tcn backbone.
+    hybrid_cnn_layers: int = 2
 
     # LRU eigenvalue magnitude bounds (r = exp(-exp(nu_log)) in [r_min, r_max)).
     # These only shape the INIT distribution -- gradients can still move r

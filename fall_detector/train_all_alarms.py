@@ -42,7 +42,7 @@ def main():
     ap.add_argument("--data-root", default="data")
     ap.add_argument("--out-dir", default="fall_detector/checkpoints")
     ap.add_argument("--backbone", default="lru",
-                    choices=["lru", "gru", "lstm", "tcn", "transformer"])
+                    choices=["lru", "gru", "lstm", "tcn", "cnn_lstm", "transformer"])
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--modes", nargs="+", default=ALL_MODES, choices=ALL_MODES,

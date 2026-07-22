@@ -177,7 +177,8 @@ def main():
     ap.add_argument("--data-root", default="data")
     ap.add_argument("--out", default="fall_detector/fall_model.pt")
     ap.add_argument("--backbone", default="lru",
-                    choices=["lru", "gru", "lstm", "tcn", "transformer"])
+                    choices=["lru", "gru", "lstm", "tcn", "cnn_lstm", "transformer"])
+    ap.add_argument("--d-model", type=int, default=Config().model.d_model)
     ap.add_argument("--epochs", type=int, default=120)
     ap.add_argument("--alarm-mode", default="hmm4_early",
                     choices=["threshold", "hmm2", "hmm4_early", "hmm4", "kalman", "cusum"])
@@ -185,16 +186,26 @@ def main():
     ap.add_argument("--engineered-features", action="store_true",
                     help="enable accel_mag/gyro_mag/jerk/energy channels "
                          "(off by default -- see README)")
+    ap.add_argument("--chunk-window-tokens", type=int, default=0,
+                    help="split long ADL clips into overlapping windows of this "
+                         "many tokens instead of one tail crop (0 disables)")
+    ap.add_argument("--chunk-stride-tokens", type=int, default=0,
+                    help="stride between chunked windows (only used if "
+                         "--chunk-window-tokens > 0)")
     args = ap.parse_args()
 
     cfg = Config()
     cfg.data.data_root = args.data_root
     cfg.model.backbone = args.backbone
+    cfg.model.d_model = args.d_model
+    cfg.model.d_state = args.d_model
     cfg.train.epochs = args.epochs
     cfg.alarm.mode = args.alarm_mode
     cfg.eval.seed = args.seed
     if args.engineered_features:
         cfg.data.use_engineered_features = True
+    cfg.data.chunk_window_tokens = args.chunk_window_tokens
+    cfg.data.chunk_stride_tokens = args.chunk_stride_tokens
 
     ckpt = build_checkpoint(cfg)
     torch.save(ckpt, args.out)

@@ -1,20 +1,22 @@
 """Real-time streaming fall inference from a checkpoint made by train_final.py.
 
 Deployment model: feed the detector one IMU sample at a time (as they arrive off
-the serial port). For recurrent backbones (lru/gru/lstm -- the default and only
-ones train_final.py deploys), it carries the backbone's hidden state forward
-and does a true O(1)-per-step incremental update: no window buffer, no
-recompute over past samples. This is mathematically identical to a full
-forward() pass over the whole history (see model.py's LRUCell.step /
-_RNNWrap.step) but avoids the O(T^2) (LRU) / O(T) (GRU/LSTM) cost of
-re-scanning a growing buffer on every sample, which was the actual cause of
-inference falling behind real time on slower hardware (looks like "risk stops
-printing," not a memory issue -- CPU time per sample exceeding the ~100ms
-budget at 10Hz once the old fixed window filled up).
+the serial port). For backbones with an incremental form (lru/gru/lstm/tcn/
+cnn_lstm -- everything except transformer), it carries the backbone's hidden
+state forward and does a true O(1)-per-step incremental update: no window
+buffer, no recompute over past samples. This is mathematically identical to a
+full forward() pass over the whole history (see model.py's LRUCell.step /
+_RNNWrap.step / _CausalTCN.step) but avoids the O(T^2) (LRU) / O(T) (others)
+cost of re-scanning a growing buffer on every sample, which was the actual
+cause of inference falling behind real time on slower hardware (looks like
+"risk stops printing," not a memory issue -- CPU time per sample exceeding the
+~100ms budget at 10Hz once the old fixed window filled up).
 
-TCN/transformer backbones have no cheap incremental form, so they fall back to
-the old windowed-recompute path (bounded by `window_tokens` from the
-checkpoint) -- they're ablation-only backbones, not what gets deployed.
+Only transformer has no cheap incremental form (full self-attention over the
+whole history each step), so it falls back to the old windowed-recompute path
+(bounded by `window_tokens` from the checkpoint) -- and given its training
+cost was already prohibitive in practice, it's not a backbone that gets
+deployed anyway.
 
     from fall_detector.infer import RealTimeFallDetector
     det = RealTimeFallDetector("fall_detector/fall_model.pt")

@@ -144,17 +144,18 @@ class _Head(nn.Module):
 
 
 class _CausalTCN(nn.Module):
-    def __init__(self, cfg: ModelConfig):
+    def __init__(self, d_model: int, kernel: int, n_layers: int):
         super().__init__()
+        self.d_model = d_model
+        self.kernel = kernel
+        self.dilations = [2**i for i in range(n_layers)]
         layers = []
-        for i in range(cfg.tcn_layers):
-            d = 2**i
-            pad = (cfg.tcn_kernel - 1) * d
-            layers.append(nn.Conv1d(cfg.d_model, cfg.d_model, cfg.tcn_kernel,
-                                    padding=pad, dilation=d))
+        for d in self.dilations:
+            pad = (kernel - 1) * d
+            layers.append(nn.Conv1d(d_model, d_model, kernel, padding=pad, dilation=d))
             layers.append(nn.GELU())
         self.layers = nn.ModuleList(layers)
-        self.chomp = [(cfg.tcn_kernel - 1) * (2**i) for i in range(cfg.tcn_layers)]
+        self.chomp = [(kernel - 1) * d for d in self.dilations]
 
     def forward(self, x):
         h = x.transpose(1, 2)                            # (B, C, T)
@@ -166,6 +167,33 @@ class _CausalTCN(nn.Module):
             else:
                 h = layer(h)
         return h.transpose(1, 2)
+
+    # ------------------------------------------------------------------
+    # Incremental interface: each conv layer's receptive field is fixed
+    # ((kernel-1)*dilation past inputs), so a ring buffer of exactly that
+    # many past inputs lets one new sample be processed in O(1) per layer,
+    # instead of recomputing the whole causal stack over a growing window
+    # (which was the actual cause of live inference falling behind on
+    # slower hardware for the other backbones before they got this treatment).
+    def init_state(self, batch_size: int, device):
+        return [torch.zeros(batch_size, self.d_model, (self.kernel - 1) * d, device=device)
+                for d in self.dilations]
+
+    def step(self, u_t: torch.Tensor, state):
+        h = u_t.unsqueeze(-1)                             # (B, C, 1) newest raw input
+        new_state = []
+        ci = 0
+        for layer in self.layers:
+            if isinstance(layer, nn.Conv1d):
+                buf = state[ci]                            # (B, C, recep)
+                window = torch.cat([buf, h], dim=-1)        # (B, C, recep+1)
+                h = F.conv1d(window, layer.weight, layer.bias,
+                            dilation=layer.dilation, groups=layer.groups)  # (B, C, 1)
+                new_state.append(window[..., 1:])          # slide buffer (works even if recep=0)
+                ci += 1
+            else:
+                h = layer(h)                               # GELU, elementwise
+        return h.squeeze(-1), new_state
 
 
 class _CausalTransformer(nn.Module):
@@ -202,6 +230,31 @@ class _RNNWrap(nn.Module):
         return y.squeeze(1), state
 
 
+class _CNNLSTMHybrid(nn.Module):
+    """Causal CNN feature extractor (shallow, local receptive field) -> LSTM
+    (longer-range temporal modeling): the "hybrid CNN-LSTM" architecture most
+    consistently cited in the wearable IMU fall-detection literature (CNN
+    extracts local structure per step, LSTM models the sequence across those
+    features). Both halves are incremental (O(1)/step), so the hybrid is too."""
+
+    def __init__(self, cfg: ModelConfig):
+        super().__init__()
+        self.cnn = _CausalTCN(cfg.d_model, cfg.tcn_kernel, cfg.hybrid_cnn_layers)
+        self.lstm = _RNNWrap(nn.LSTM(cfg.d_model, cfg.d_model, batch_first=True))
+
+    def forward(self, x):
+        return self.lstm(self.cnn(x))
+
+    def init_state(self, batch_size: int, device):
+        return (self.cnn.init_state(batch_size, device), self.lstm.init_state(batch_size, device))
+
+    def step(self, u_t: torch.Tensor, state):
+        cnn_state, lstm_state = state
+        h, cnn_state = self.cnn.step(u_t, cnn_state)
+        y, lstm_state = self.lstm.step(h, lstm_state)
+        return y, (cnn_state, lstm_state)
+
+
 def build_model(in_dim: int, cfg: ModelConfig) -> nn.Module:
     b = cfg.backbone
     if b == "lru":
@@ -212,7 +265,9 @@ def build_model(in_dim: int, cfg: ModelConfig) -> nn.Module:
     elif b == "lstm":
         backbone = _RNNWrap(nn.LSTM(cfg.d_model, cfg.d_model, batch_first=True))
     elif b == "tcn":
-        backbone = _CausalTCN(cfg)
+        backbone = _CausalTCN(cfg.d_model, cfg.tcn_kernel, cfg.tcn_layers)
+    elif b == "cnn_lstm":
+        backbone = _CNNLSTMHybrid(cfg)
     elif b == "transformer":
         backbone = _CausalTransformer(cfg)
     else:
