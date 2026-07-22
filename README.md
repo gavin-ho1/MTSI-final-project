@@ -80,3 +80,9 @@ python3 -m fall_detector.live_alarm --checkpoint fall_detector/fall_model.pt \
 ```
 
 Omit `--threshold`/`--alarm-mode`/`--persistence` to use whatever the checkpoint self-calibrated (printed at the end of step 1) — but treat that as a starting point, not the final answer: it's fit on a small offline dataset, and a threshold tuned by watching *live* risk values has consistently worked better in practice than the offline-calibrated one. **A new checkpoint's calibrated threshold will not match an old one's** — retuning after every retrain is expected, not a sign something broke.
+
+Best Model So Far:
+
+```sh
+python3 -m fall_detector.live_alarm --checkpoint fall_detector/fall_model_xgb.joblib     --alarm-mode threshold --threshold 0.5 --persistence 2
+```
