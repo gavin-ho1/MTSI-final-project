@@ -38,6 +38,12 @@ FEATURE_NAMES = ["ax", "ay", "az", "gx", "gy", "gz",
                  "accel_mag", "gyro_mag", "jerk", "energy",
                  "accel_mag_std", "accel_mag_max", "gyro_mag_std", "gyro_mag_max"]
 
+# Duplicated from infer.py rather than imported: infer.py pulls in torch, and
+# torch + xgboost loaded in the same process segfaults (see live_alarm.py's
+# lazy-import comment) -- classical.py must not import anything from infer.py.
+QUICK_FIRE_WINDOW = 3
+QUICK_FIRE_COUNT = 2
+
 
 def _causal_rolling(x: np.ndarray, window: int, fn) -> np.ndarray:
     out = np.empty_like(x, dtype=np.float64)
@@ -217,6 +223,7 @@ class ClassicalFallDetector:
     def reset(self) -> None:
         self.streamer.reset()
         self._run = 0
+        self._recent_above: deque = deque(maxlen=QUICK_FIRE_WINDOW)  # threshold quick-fire window
         self._cusum_s = 0.0
         self._kalman_x: Optional[float] = None
         self._kalman_p = 1.0
@@ -239,8 +246,11 @@ class ClassicalFallDetector:
     def _alarm_step(self, risk: float) -> bool:
         # same decision logic as infer.RealTimeFallDetector._alarm_step
         if self.alarm_mode == "threshold":
-            self._run = self._run + 1 if risk >= self.threshold else 0
-            return self._run >= self.persistence
+            above = risk >= self.threshold
+            self._run = self._run + 1 if above else 0
+            self._recent_above.append(above)
+            quick_fire = sum(self._recent_above) >= QUICK_FIRE_COUNT
+            return self._run >= self.persistence or quick_fire
         if self.alarm_mode == "kalman":
             if self._kalman_x is None:
                 self._kalman_x = risk

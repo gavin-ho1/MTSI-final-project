@@ -42,6 +42,15 @@ from .config import ACCEL_COLUMNS, GYRO_COLUMNS, ModelConfig
 from .kinematics import EngineeredFeatureStreamer
 from .model import build_model
 
+# "threshold" alarm mode also fires early if at least QUICK_FIRE_COUNT of the
+# last QUICK_FIRE_WINDOW raw-risk samples were above threshold, on top of the
+# usual `persistence` consecutive-sample requirement -- catches a fall whose
+# risk spikes then briefly dips (e.g. one noisy low sample) that would
+# otherwise reset the consecutive-run counter to 0 and never reach
+# `persistence`.
+QUICK_FIRE_WINDOW = 3
+QUICK_FIRE_COUNT = 2
+
 
 class RealTimeFallDetector:
     def __init__(self, checkpoint_path: str, device: str = "cpu",
@@ -149,6 +158,7 @@ class RealTimeFallDetector:
         feature buffer or the `fired` latch. Used both by reset() and by the
         idle-based periodic reset during a long live session."""
         self._run = 0                                  # threshold/kalman persistence counter
+        self._recent_above: deque = deque(maxlen=QUICK_FIRE_WINDOW)  # threshold quick-fire window
         self._cusum_s = 0.0                             # CUSUM accumulator
         self._kalman_x: Optional[float] = None          # Kalman filtered estimate
         self._kalman_p = 1.0                            # Kalman estimate variance
@@ -175,8 +185,11 @@ class RealTimeFallDetector:
 
     def _alarm_step(self, risk: float) -> bool:
         if self.alarm_mode == "threshold":
-            self._run = self._run + 1 if risk >= self.threshold else 0
-            return self._run >= self.persistence
+            above = risk >= self.threshold
+            self._run = self._run + 1 if above else 0
+            self._recent_above.append(above)
+            quick_fire = sum(self._recent_above) >= QUICK_FIRE_COUNT
+            return self._run >= self.persistence or quick_fire
 
         if self.alarm_mode == "kalman":
             if self._kalman_x is None:
