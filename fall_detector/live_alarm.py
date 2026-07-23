@@ -60,19 +60,20 @@ ALARM_REPEATS = 8            # number of low/high cycles per fired event
 
 # Servo actuation on alarm (wiring/behavior copied from run_servo.py):
 # GPIO12 hardware-PWM channel driving a hobby servo at 50 Hz. When the alarm
-# fires we sweep it out to SERVO_ALARM_ANGLE and back to SERVO_REST_ANGLE once
-# (e.g. to release a latch / raise a flag), then leave it at rest.
+# fires we sweep it out to SERVO_ALARM_ANGLE and leave it there (e.g. to
+# release a latch / raise a flag) -- it stays open until the servo is next
+# zeroed (program restart), it does not snap back to rest on its own.
 SERVO_PWM_CHANNEL = 0        # channel 0 = GPIO12
 SERVO_PWM_CHIP = 0
 SERVO_PWM_HZ = 50
 SERVO_REST_ANGLE = 0
 SERVO_ALARM_ANGLE = 90
 SERVO_STEP_DELAY = 0.001     # seconds between 1-degree steps (sweep speed)
-SERVO_HOLD_SEC = 2.0         # seconds held at the alarm angle before returning
 SERVO_ZERO_SETTLE_SEC = 1.0  # time to let the servo physically reach rest on startup
 
 _buzzer_pwm = None
 _servo_pwm = None
+_servo_angle = SERVO_REST_ANGLE   # tracks physical position since the servo now stays open across alarms
 
 
 def _beep(freq, duration=0.3):
@@ -112,25 +113,33 @@ def setup_servo():
     duty cycle for a moment to let it physically travel there before anything
     else touches the pin.
     """
-    global _servo_pwm
+    global _servo_pwm, _servo_angle
     _servo_pwm = HardwarePWM(pwm_channel=SERVO_PWM_CHANNEL, hz=SERVO_PWM_HZ,
                              chip=SERVO_PWM_CHIP)
     _servo_pwm.start(_angle_to_duty(SERVO_REST_ANGLE))
+    _servo_angle = SERVO_REST_ANGLE
     time.sleep(SERVO_ZERO_SETTLE_SEC)
 
 
 def actuate_servo():
-    """Single sweep to the alarm angle and back to rest (fired on each alarm)."""
+    """Sweep to the alarm angle and stay there (fired on each alarm).
+
+    Deliberately does not sweep back to rest -- the open position is meant to
+    stay visible/latched until the servo is re-zeroed (e.g. next run's
+    setup_servo(), or a future explicit reset), not snap shut right after the
+    alarm. Tracks _servo_angle so a second alarm while already open doesn't
+    jerk back to rest before re-sweeping -- it just no-ops.
+    """
+    global _servo_angle
     if _servo_pwm is None:
         return
-    step = 1 if SERVO_ALARM_ANGLE >= SERVO_REST_ANGLE else -1
-    for a in range(SERVO_REST_ANGLE, SERVO_ALARM_ANGLE + step, step):
+    if _servo_angle == SERVO_ALARM_ANGLE:
+        return
+    step = 1 if SERVO_ALARM_ANGLE >= _servo_angle else -1
+    for a in range(_servo_angle, SERVO_ALARM_ANGLE + step, step):
         _servo_pwm.change_duty_cycle(_angle_to_duty(a))
         time.sleep(SERVO_STEP_DELAY)
-    time.sleep(SERVO_HOLD_SEC)
-    for a in range(SERVO_ALARM_ANGLE, SERVO_REST_ANGLE - step, -step):
-        _servo_pwm.change_duty_cycle(_angle_to_duty(a))
-        time.sleep(SERVO_STEP_DELAY)
+    _servo_angle = SERVO_ALARM_ANGLE
 
 
 def parse_line(line):
