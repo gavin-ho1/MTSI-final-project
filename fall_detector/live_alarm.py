@@ -23,6 +23,7 @@ Stop with Ctrl+C.
 
 import argparse
 import sys
+import threading
 import time
 
 import RPi.GPIO as GPIO
@@ -234,8 +235,14 @@ def main():
             print(msg)
 
             if out["fired_now"]:
-                sound_alarm()
+                # Buzz and move the servo simultaneously -- the servo must not
+                # wait for the buzzer to finish. Run the buzzer on a side thread
+                # and the servo here, then join so both complete before we
+                # re-arm the detector for the next event.
+                buzzer_thread = threading.Thread(target=sound_alarm, daemon=True)
+                buzzer_thread.start()
                 actuate_servo()
+                buzzer_thread.join()
                 detector.reset()   # re-arm for the next event
 
     except KeyboardInterrupt:
