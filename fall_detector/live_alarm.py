@@ -69,6 +69,7 @@ SERVO_REST_ANGLE = 0
 SERVO_ALARM_ANGLE = 90
 SERVO_STEP_DELAY = 0.001     # seconds between 1-degree steps (sweep speed)
 SERVO_HOLD_SEC = 2.0         # seconds held at the alarm angle before returning
+SERVO_ZERO_SETTLE_SEC = 1.0  # time to let the servo physically reach rest on startup
 
 _buzzer_pwm = None
 _servo_pwm = None
@@ -104,10 +105,18 @@ def _angle_to_duty(angle):
 
 
 def setup_servo():
+    """Starts the servo PWM and zeros it to SERVO_REST_ANGLE.
+
+    The servo may be sitting anywhere when the process starts (last position
+    from a prior run, or wherever it powered up), so we hold the rest-angle
+    duty cycle for a moment to let it physically travel there before anything
+    else touches the pin.
+    """
     global _servo_pwm
     _servo_pwm = HardwarePWM(pwm_channel=SERVO_PWM_CHANNEL, hz=SERVO_PWM_HZ,
                              chip=SERVO_PWM_CHIP)
     _servo_pwm.start(_angle_to_duty(SERVO_REST_ANGLE))
+    time.sleep(SERVO_ZERO_SETTLE_SEC)
 
 
 def actuate_servo():
@@ -195,6 +204,9 @@ def main():
 
     setup_buzzer()
     setup_servo()
+    print(f"Servo zeroed to {SERVO_REST_ANGLE} degrees.")
+
+    input("Press Enter to start monitoring...")
 
     try:
         ser = serial.Serial(args.port, args.baud, timeout=2)
