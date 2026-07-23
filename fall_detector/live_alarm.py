@@ -22,9 +22,12 @@ Stop with Ctrl+C.
 """
 
 import argparse
+import json
 import sys
 import threading
 import time
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import RPi.GPIO as GPIO
 import serial
@@ -142,6 +145,214 @@ def actuate_servo():
     _servo_angle = SERVO_ALARM_ANGLE
 
 
+# ---------------------------------------------------------------------------
+# Live risk plot, served over HTTP so the graph renders in a browser on
+# whatever machine you view it from -- the Pi never runs a plotting library or
+# opens a display of its own. Per-sample cost on the Pi side is just an
+# O(1) append to a bounded deque; the deque is only serialized to JSON when a
+# browser happens to poll it, off the main detection loop's thread, so it
+# doesn't compete with the 10 Hz inference loop for CPU.
+_plot_lock = threading.Lock()
+_plot_history: deque = deque()  # each item: (elapsed_sec, risk, fired)
+_plot_start_time = None
+_plot_threshold = None
+_plot_window_sec = 30.0
+
+
+def _plot_record(risk, fired):
+    if _plot_start_time is None:
+        return
+    now = time.monotonic() - _plot_start_time
+    with _plot_lock:
+        _plot_history.append((now, risk, fired))
+        cutoff = now - _plot_window_sec
+        while _plot_history and _plot_history[0][0] < cutoff:
+            _plot_history.popleft()
+
+
+_PLOT_HTML = """<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Fall detector -- live risk</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --surface: #fcfcfb; --ink: #0b0b0b; --ink-secondary: #52514e;
+    --muted: #898781; --grid: #e1e0d9; --baseline: #c3c2b7;
+    --series: #2a78d6; --critical: #d03b3b; --threshold: #898781;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --surface: #1a1a19; --ink: #ffffff; --ink-secondary: #c3c2b7;
+      --muted: #898781; --grid: #2c2c2a; --baseline: #383835;
+      --series: #3987e5; --critical: #e66767; --threshold: #898787;
+    }
+  }
+  html, body { margin: 0; height: 100%; background: var(--surface);
+               font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  #wrap { padding: 16px 20px; box-sizing: border-box; height: 100%; }
+  h1 { font-size: 15px; font-weight: 600; color: var(--ink); margin: 0 0 2px; }
+  #status { font-size: 12px; color: var(--ink-secondary); margin-bottom: 12px; }
+  #status.fired { color: var(--critical); font-weight: 600; }
+  canvas { width: 100%; height: calc(100% - 60px); display: block; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <h1>Fall detector -- live risk</h1>
+  <div id="status">connecting...</div>
+  <canvas id="chart"></canvas>
+</div>
+<script>
+const canvas = document.getElementById('chart');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const style = getComputedStyle(document.documentElement);
+const col = name => style.getPropertyValue(name).trim();
+
+function resize() {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = canvas.clientWidth * dpr;
+  canvas.height = canvas.clientHeight * dpr;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+window.addEventListener('resize', resize);
+
+function draw(points, threshold, windowSec) {
+  resize();
+  const w = canvas.clientWidth, h = canvas.clientHeight;
+  const padL = 34, padB = 20, padT = 8, padR = 8;
+  const plotW = w - padL - padR, plotH = h - padT - padB;
+  ctx.clearRect(0, 0, w, h);
+  if (!points.length) return;
+
+  const tMax = points[points.length - 1][0];
+  const tMin = Math.max(0, tMax - windowSec);
+  const x = t => padL + ((t - tMin) / windowSec) * plotW;
+  const y = r => padT + (1 - r) * plotH;
+
+  // gridlines + risk axis labels (0, 0.5, 1)
+  ctx.strokeStyle = col('--grid');
+  ctx.fillStyle = col('--muted');
+  ctx.font = '10px system-ui, sans-serif';
+  ctx.lineWidth = 1;
+  [0, 0.5, 1].forEach(r => {
+    const yy = y(r);
+    ctx.beginPath();
+    ctx.moveTo(padL, yy);
+    ctx.lineTo(padL + plotW, yy);
+    ctx.stroke();
+    ctx.fillText(r.toFixed(1), 4, yy + 3);
+  });
+
+  // threshold reference line
+  if (threshold !== null && threshold !== undefined) {
+    ctx.strokeStyle = col('--threshold');
+    ctx.setLineDash([4, 4]);
+    ctx.beginPath();
+    ctx.moveTo(padL, y(threshold));
+    ctx.lineTo(padL + plotW, y(threshold));
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // baseline
+  ctx.strokeStyle = col('--baseline');
+  ctx.beginPath();
+  ctx.moveTo(padL, padT + plotH);
+  ctx.lineTo(padL + plotW, padT + plotH);
+  ctx.stroke();
+
+  // risk line
+  ctx.strokeStyle = col('--series');
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  points.forEach(([t, r], i) => {
+    if (t < tMin) return;
+    const px = x(t), py = y(r);
+    if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+  });
+  ctx.stroke();
+
+  // fired-event markers
+  ctx.fillStyle = col('--critical');
+  points.forEach(([t, r, fired]) => {
+    if (fired && t >= tMin) {
+      ctx.beginPath();
+      ctx.arc(x(t), y(r), 4, 0, 2 * Math.PI);
+      ctx.fill();
+    }
+  });
+}
+
+async function tick() {
+  try {
+    const res = await fetch('/data.json', { cache: 'no-store' });
+    const data = await res.json();
+    draw(data.points, data.threshold, data.window_sec);
+    const last = data.points[data.points.length - 1];
+    if (last && last[2]) {
+      statusEl.textContent = 'risk = ' + last[1].toFixed(3) + '  -- FIRED';
+      statusEl.className = 'fired';
+    } else if (last) {
+      statusEl.textContent = 'risk = ' + last[1].toFixed(3);
+      statusEl.className = '';
+    } else {
+      statusEl.textContent = 'waiting for samples...';
+      statusEl.className = '';
+    }
+  } catch (e) {
+    statusEl.textContent = 'disconnected -- retrying...';
+  }
+  setTimeout(tick, 200);
+}
+tick();
+</script>
+</body>
+</html>
+"""
+
+
+class _PlotRequestHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass  # silence per-request logging so it doesn't clutter the risk= console output
+
+    def do_GET(self):
+        if self.path.startswith("/data.json"):
+            with _plot_lock:
+                points = list(_plot_history)
+            body = json.dumps({
+                "points": points,
+                "threshold": _plot_threshold,
+                "window_sec": _plot_window_sec,
+            }).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = _PLOT_HTML.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+
+def start_plot_server(port, threshold, window_sec):
+    """Starts the live-plot HTTP server on a daemon thread and returns its URL."""
+    global _plot_start_time, _plot_threshold, _plot_window_sec
+    _plot_start_time = time.monotonic()
+    _plot_threshold = threshold
+    _plot_window_sec = window_sec
+    server = ThreadingHTTPServer(("0.0.0.0", port), _PlotRequestHandler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
 def parse_line(line):
     """Turns 'key : value,key2 : value2' into a dict of key -> value (float when possible)."""
     result = {}
@@ -186,6 +397,14 @@ def main():
     parser.add_argument("--persistence", type=int, default=None,
                         help="consecutive above-threshold samples required to "
                              "fire -- overrides the checkpoint's calibrated value")
+    parser.add_argument("--plot", action="store_true",
+                        help="serve a live risk-over-time plot over HTTP -- view it "
+                             "by pointing a browser on another machine at "
+                             "http://<pi-ip>:<plot-port>/")
+    parser.add_argument("--plot-port", type=int, default=8765,
+                        help="port for the live-plot HTTP server (default: 8765)")
+    parser.add_argument("--plot-window-sec", type=float, default=30.0,
+                        help="seconds of risk history shown in the live plot")
     args = parser.parse_args()
 
     print(f"Loading fall detector from {args.checkpoint}...")
@@ -214,6 +433,11 @@ def main():
     setup_buzzer()
     setup_servo()
     print(f"Servo zeroed to {SERVO_REST_ANGLE} degrees.")
+
+    if args.plot:
+        start_plot_server(args.plot_port, detector.threshold, args.plot_window_sec)
+        print(f"Live plot: http://<pi-ip>:{args.plot_port}/  "
+              f"(find <pi-ip> with `hostname -I` on the Pi)")
 
     input("Press Enter to start monitoring...")
 
@@ -247,6 +471,9 @@ def main():
                 # never kill an unattended safety loop -- skip it and keep going.
                 print(f"[warn] skipping malformed sample: {e}")
                 continue
+
+            if args.plot:
+                _plot_record(out["risk"], out["fired_now"])
 
             msg = f"risk={out['risk']:.3f}"
             if out.get("idle_reset"):
