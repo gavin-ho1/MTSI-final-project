@@ -1,0 +1,258 @@
+% XGBoost fall-detector architecture diagram -- hand-written TikZ
+% Numbers taken directly from fall_detector/fall_model_xgb.joblib:
+%   300 trees, max_depth 6, lr 0.3, scale_pos_weight 5,
+%   base margin b0 = -1.04 (base_score 0.261), 8740 leaves total,
+%   binary:logistic, threshold alarm (tau, P consecutive).
+% Compile: pdflatex xgb_tikz.tex
+\documentclass[border=8pt]{standalone}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, fit, backgrounds,
+                decorations.pathreplacing}
+
+% -- Colour palette ------------------------------------------------------------
+\colorlet{cInput}{blue!18}
+\colorlet{cFeat}{cyan!16}
+\colorlet{cTree}{green!20}
+\colorlet{cSum}{black!8}
+\colorlet{cSig}{orange!22}
+\colorlet{cRisk}{red!14}
+\definecolor{cAlarm}{HTML}{C0392B}
+\colorlet{cEng}{teal!55!black}
+\colorlet{cBBbg}{orange!4}
+\colorlet{cBBborder}{orange!45}
+\colorlet{cADbg}{violet!4}
+\colorlet{cADborder}{violet!45}
+\colorlet{cRaw}{blue!55}
+
+\begin{document}
+\begin{tikzpicture}[
+  >=Stealth,
+  every node/.style={font=\small},
+  block/.style={
+    draw=black!50, thick,
+    rounded corners=3pt,
+    align=center,
+    inner xsep=7pt, inner ysep=6pt,
+  },
+  arr/.style={
+    ->, draw=black!60, thick,
+    shorten >=1pt, shorten <=1pt,
+  },
+]
+
+% =============================================================================
+% INPUT: raw IMU sample, 6 channels @ 10 Hz
+% =============================================================================
+\node[block, fill=cInput] (input) at (0,0) {
+  \textbf{Input} $u_t$\\[2pt]
+  \footnotesize 6-ch IMU sample\\
+  \footnotesize $\{a_x,a_y,a_z,g_x,g_y,g_z\}$\\
+  \footnotesize @ 10\,Hz serial
+};
+
+% -- Causal window strip above input (0.4 s -> 4 samples) ---------------------
+\coordinate (sw) at ($(input.north west) + (0.10, 0.48)$);
+% past samples (gray)
+\foreach \i in {0, 1} {
+  \fill[black!8, draw=black!22, thin]
+    ($(sw)+({(\i)*0.235},0)$) rectangle ($(sw)+({(\i)*0.235+0.20},0.23)$);
+}
+% window samples (blue = w=4)
+\foreach \i in {2, 3, 4, 5} {
+  \fill[cInput!55, draw=blue!45, semithick]
+    ($(sw)+({(\i)*0.235},0)$) rectangle ($(sw)+({(\i)*0.235+0.20},0.23)$);
+}
+\draw[decorate, decoration={brace, amplitude=3.5pt, raise=2pt}]
+  ($(sw)+({2*0.235},0.23)$) -- ($(sw)+({5*0.235+0.20},0.23)$)
+  node[midway, above=5pt, font=\tiny\bfseries, text=blue!70!black]
+    {$w\!=\!4$ (0.4\,s)};
+\draw[->, black!22, ultra thin]
+  ($(sw)+(-0.04,-0.06)$) -- ($(sw)+({6*0.235+0.10},-0.06)$)
+  node[right, font=\tiny, text=black!35] {time};
+\draw[->, black!45, shorten >=2pt]
+  ($(sw)+({4*0.235},0)$) -- (input.north);
+
+% =============================================================================
+% FEATURE STREAMER: 6 raw -> 14 engineered (causal, stateful)
+% =============================================================================
+\node[block, fill=cFeat, right=6mm of input] (feat) {%
+  \tikz[baseline=0.02cm]{%
+    % 6 raw dots (left) fan out to 14 dots (right)
+    \foreach \i in {0,...,5}{\fill[cRaw] (0,{\i*0.09}) circle (1.1pt);}%
+    \foreach \j in {0,...,13}{\fill[cEng] (0.7,{\j*0.038}) circle (1.0pt);}%
+    \foreach \i in {0,...,5}{%
+      \draw[black!18, very thin] (0,{\i*0.09}) -- (0.7,{(\i)*0.038+0.10});%
+      \draw[black!18, very thin] (0,{\i*0.09}) -- (0.7,{(\i)*0.038+0.32});%
+    }%
+  }\\[3pt]%
+  \textbf{Feature streamer}\\[-1pt]%
+  \footnotesize $6 \to 14$ dims\\[-2pt]%
+  \footnotesize $|a|,|g|$, jerk, energy,\\[-2pt]%
+  \footnotesize rolling std / max%
+};
+
+% =============================================================================
+% XGBOOST ENSEMBLE: 300 depth-6 trees
+% =============================================================================
+% mini tree macro: draws a small depth-2 tree with left-shift #1
+\newcommand{\minitree}[1]{%
+  \begin{scope}[shift={(#1,0)}]%
+    \draw[black!35, thin] (0,0.55)--(-0.22,0.28) (0,0.55)--(0.22,0.28);%
+    \draw[black!35, thin] (-0.22,0.28)--(-0.33,0.02) (-0.22,0.28)--(-0.11,0.02);%
+    \draw[black!35, thin] (0.22,0.28)--(0.11,0.02) (0.22,0.28)--(0.33,0.02);%
+    \fill[black!55] (0,0.55) circle (1.3pt);%
+    \fill[black!45] (-0.22,0.28) circle (1.1pt);%
+    \fill[black!45] (0.22,0.28) circle (1.1pt);%
+    \fill[cAlarm!70] (-0.33,0.02) circle (1.2pt);%
+    \fill[cAlarm!70] (-0.11,0.02) circle (1.2pt);%
+    \fill[cAlarm!70] (0.11,0.02) circle (1.2pt);%
+    \fill[cAlarm!70] (0.33,0.02) circle (1.2pt);%
+  \end{scope}%
+}
+\node[block, fill=cTree, minimum width=3.4cm, right=7mm of feat] (ens) {%
+  \tikz[baseline=0.02cm]{%
+    \minitree{0.0}%
+    \minitree{0.95}%
+    \node[font=\small, text=black!45] at (1.75,0.28) {$\cdots$};%
+    \minitree{2.55}%
+  }\\[4pt]%
+  \textbf{XGBoost ensemble}\\[3pt]%
+  \footnotesize $T\!=\!300$ trees, depth $6$\\[2pt]%
+  \footnotesize lr $\eta\!=\!0.3$,\; $w^{+}\!=\!5$\\[2pt]%
+  \footnotesize 8{,}740 leaves total\\[2pt]%
+  \footnotesize $f_k(x)\in[-1.26,\,1.32]$
+};
+
+% recurrence-free note above ensemble (each tree sees the full 14-d vector)
+\coordinate (ee) at ($(ens.north east)+(0,0.55)$);
+\coordinate (ew) at ($(ens.north west)+(0,0.55)$);
+\draw[->, black!45, thin]
+  (ens.north west) -- (ew)
+  -- node[above, font=\footnotesize, text=black!55, inner sep=2pt]
+       {each tree sees all 14 dims}
+     (ee)
+  -- (ens.north east);
+
+% =============================================================================
+% SUM: additive score + base margin
+% =============================================================================
+\node[block, fill=cSum, right=7mm of ens] (sum) {%
+  \tikz[baseline=0.05cm]{%
+    \node[font=\Large, text=black!55] {$\displaystyle\sum$};%
+  }\\[2pt]%
+  \footnotesize\textbf{Additive score}\\[2pt]%
+  \footnotesize $s_t=b_0+\sum_{k=1}^{T} f_k(x_t)$\\[2pt]%
+  \footnotesize $b_0=-1.04$%
+};
+
+% =============================================================================
+% SIGMOID -> risk
+% =============================================================================
+\node[block, fill=cSig, right=6mm of sum] (sig) {%
+  \tikz[baseline=0.06cm]{%
+    \draw[black!22, very thin] (0,0)--(0.9,0);%
+    \draw[black!22, very thin] (0.45,-0.05)--(0.45,0.42);%
+    \draw[black!55, thick] plot[smooth, samples=40, domain=0:0.9]%
+      (\x, {0.36/(1+exp(-11*(\x-0.45)))});%
+  }\\[2pt]%
+  \textbf{Sigmoid}\\[-1pt]%
+  \footnotesize $r_t=\sigma(s_t)$%
+};
+
+\node[draw=black!50, circle, fill=cRisk, thick,
+      minimum size=0.9cm, right=6mm of sig] (rt) {$r_t$};
+
+% =============================================================================
+% ALARM DECODER: persistence-gated threshold
+% =============================================================================
+% bar strip = recent risk stream; dashed line = tau; last P bars over tau fire.
+\node[block, fill=cADbg, draw=cADborder, right=11mm of rt] (gate) {%
+  \tikz[baseline=0.0cm]{%
+    \def\thr{0.30}%
+    \foreach \i/\h in {0/0.10, 1/0.16, 2/0.12, 3/0.22, 4/0.46, 5/0.52}{%
+      \pgfmathparse{\h > \thr ? 1 : 0}\edef\hot{\pgfmathresult}%
+      \ifnum\hot=1%
+        \fill[cAlarm!65] ({\i*0.24},0) rectangle ({\i*0.24+0.16},\h);%
+      \else%
+        \fill[black!25] ({\i*0.24},0) rectangle ({\i*0.24+0.16},\h);%
+      \fi%
+    }%
+    \draw[black!22, very thin] (-0.03,0)--(1.5,0);%
+    \draw[cAlarm!70, thin, dashed] (-0.03,\thr)--(1.5,\thr)%
+      node[right, font=\tiny, text=cAlarm] {$\tau$};%
+    \draw[decorate, decoration={brace, amplitude=3pt, raise=1pt}]%
+      (0.96,0.55) -- (1.36,0.55)%
+      node[midway, above=3pt, font=\tiny, text=cAlarm] {$P$};%
+  }\\[3pt]%
+  \textbf{Threshold alarm}\\[2pt]%
+  \footnotesize fire if $r_t\!\ge\!\tau$ for\\[-2pt]%
+  \footnotesize $P$ consecutive samples\\[3pt]%
+  \footnotesize $\tau\!=\!0.5,\; P\!=\!2$ (run)\\[-2pt]%
+  \footnotesize $\tau\!=\!0.08$ (calibrated)%
+};
+
+% =============================================================================
+% ALARM
+% =============================================================================
+\node[draw=cAlarm, circle, fill=cAlarm, text=white, very thick,
+      font=\bfseries\large, minimum size=0.95cm,
+      right=12mm of gate] (alarm) {!};
+\node[below=2mm of alarm, font=\footnotesize\bfseries, text=cAlarm]
+  {\textsc{alarm}};
+\node[below=5.5mm of alarm, font=\tiny\itshape, text=black!55, align=center]
+  {buzzer / servo};
+
+% =============================================================================
+% CONNECTIONS
+% =============================================================================
+\draw[arr] (input) -- (feat);
+\draw[arr] (feat)  -- (ens);
+\draw[arr] (ens)   -- (sum);
+\draw[arr] (sum)   -- (sig);
+\draw[arr] (sig)   -- (rt);
+\draw[arr] (rt)    -- (gate);
+\draw[arr] (gate)  -- (alarm);
+
+% =============================================================================
+% BACKGROUND GROUPING BOXES
+% =============================================================================
+\begin{pgfonlayer}{background}
+  \node[draw=cADborder, fill=cADbg, rounded corners=7pt,
+        inner xsep=9pt, inner ysep=14pt,
+        fit=(gate)] (adbox) {};
+  \coordinate (bbtop) at (input.center |- adbox.north);
+  \coordinate (bbbot) at (input.center |- adbox.south);
+  \node[draw=cBBborder, fill=cBBbg, rounded corners=7pt, inner sep=8pt,
+        fit=(input)(feat)(ens)(sum)(sig)(rt)(bbtop)(bbbot)] (bbbox) {};
+\end{pgfonlayer}
+
+\node[below=2.5mm of bbbox.south, font=\footnotesize\bfseries,
+      text=orange!60!black]
+  {Feature pipeline + gradient-boosted trees\quad(14-d input, causal)};
+
+\node[above=2.5mm of adbox.north, font=\footnotesize\bfseries,
+      text=violet!65!black]
+  {Persistence gate};
+
+\node[below=2.5mm of adbox.south, font=\footnotesize\bfseries,
+      text=violet!65!black]
+  {Alarm Decoder};
+
+% =============================================================================
+% FOOTNOTE
+% =============================================================================
+\node[anchor=north west, align=left, font=\footnotesize\itshape, text=black!55,
+      below=8mm of bbbox.south west]
+  {14 dims $=$ 6 raw $\{a_x,a_y,a_z,g_x,g_y,g_z\}$ $+$ 8 engineered
+   $\{|a|,|g|,\text{jerk},\text{energy},$\\[2pt]
+   \hphantom{14 dims $=$ }$\mathrm{std}|a|,\max|a|,\mathrm{std}|g|,\max|g|\}$;\;
+   trees cannot form magnitudes/derivatives internally, so these are required.\\[3pt]
+   Objective binary:logistic; the streamer's online features are numerically
+   identical to the offline training features.};
+
+\end{tikzpicture}
+\end{document}

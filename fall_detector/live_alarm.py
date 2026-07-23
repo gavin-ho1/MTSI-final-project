@@ -27,6 +27,7 @@ import time
 
 import RPi.GPIO as GPIO
 import serial
+from rpi_hardware_pwm import HardwarePWM
 
 # .classical and .infer are imported lazily, only once we know which one this
 # checkpoint actually needs (see _is_classical_checkpoint below) -- .infer
@@ -56,7 +57,20 @@ ALARM_HIGH_FREQ = 1200
 ALARM_BEEP_DURATION = 0.15   # seconds per tone
 ALARM_REPEATS = 8            # number of low/high cycles per fired event
 
+# Servo actuation on alarm (wiring/behavior copied from run_servo.py):
+# GPIO12 hardware-PWM channel driving a hobby servo at 50 Hz. When the alarm
+# fires we sweep it out to SERVO_ALARM_ANGLE and back to SERVO_REST_ANGLE once
+# (e.g. to release a latch / raise a flag), then leave it at rest.
+SERVO_PWM_CHANNEL = 0        # channel 0 = GPIO12
+SERVO_PWM_CHIP = 0
+SERVO_PWM_HZ = 50
+SERVO_REST_ANGLE = 0
+SERVO_ALARM_ANGLE = 90
+SERVO_STEP_DELAY = 0.001     # seconds between 1-degree steps (sweep speed)
+SERVO_HOLD_SEC = 2.0         # seconds held at the alarm angle before returning
+
 _buzzer_pwm = None
+_servo_pwm = None
 
 
 def _beep(freq, duration=0.3):
@@ -80,6 +94,33 @@ def setup_buzzer():
     GPIO.setmode(GPIO.BCM)
     GPIO.setup(BUZZER_PIN, GPIO.OUT)
     _buzzer_pwm = GPIO.PWM(BUZZER_PIN, ALARM_LOW_FREQ)
+
+
+def _angle_to_duty(angle):
+    """Servo angle (deg) -> PWM duty-cycle %, matching run_servo.py's mapping."""
+    pulse_us = 544 + (angle / 180.0) * (2400 - 544)
+    return (pulse_us / 20000.0) * 100
+
+
+def setup_servo():
+    global _servo_pwm
+    _servo_pwm = HardwarePWM(pwm_channel=SERVO_PWM_CHANNEL, hz=SERVO_PWM_HZ,
+                             chip=SERVO_PWM_CHIP)
+    _servo_pwm.start(_angle_to_duty(SERVO_REST_ANGLE))
+
+
+def actuate_servo():
+    """Single sweep to the alarm angle and back to rest (fired on each alarm)."""
+    if _servo_pwm is None:
+        return
+    step = 1 if SERVO_ALARM_ANGLE >= SERVO_REST_ANGLE else -1
+    for a in range(SERVO_REST_ANGLE, SERVO_ALARM_ANGLE + step, step):
+        _servo_pwm.change_duty_cycle(_angle_to_duty(a))
+        time.sleep(SERVO_STEP_DELAY)
+    time.sleep(SERVO_HOLD_SEC)
+    for a in range(SERVO_ALARM_ANGLE, SERVO_REST_ANGLE - step, -step):
+        _servo_pwm.change_duty_cycle(_angle_to_duty(a))
+        time.sleep(SERVO_STEP_DELAY)
 
 
 def parse_line(line):
@@ -152,12 +193,14 @@ def main():
               f"threshold={detector.threshold:.3f} persistence={detector.persistence}")
 
     setup_buzzer()
+    setup_servo()
 
     try:
         ser = serial.Serial(args.port, args.baud, timeout=2)
     except serial.SerialException as e:
         print(f"Could not open {args.port}: {e}")
         print("Check the port name with: ls /dev/tty* | grep -E 'ACM|USB'")
+        _servo_pwm.stop()
         GPIO.cleanup()
         sys.exit(1)
 
@@ -192,12 +235,14 @@ def main():
 
             if out["fired_now"]:
                 sound_alarm()
+                actuate_servo()
                 detector.reset()   # re-arm for the next event
 
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:
         ser.close()
+        _servo_pwm.stop()
         GPIO.cleanup()
 
 

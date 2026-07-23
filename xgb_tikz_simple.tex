@@ -1,0 +1,213 @@
+% XGBoost fall-detector -- plain-engineer version (no ML background needed).
+% Same pipeline as xgb_tikz.tex, but every ML term is replaced with a
+% general-engineering description. Compile: pdflatex xgb_tikz_simple.tex
+\documentclass[border=8pt]{standalone}
+\usepackage{lmodern}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta, positioning, calc, fit, backgrounds,
+                decorations.pathreplacing}
+
+% -- Colour palette ------------------------------------------------------------
+\colorlet{cSensor}{blue!18}
+\colorlet{cFeat}{cyan!16}
+\colorlet{cModel}{green!20}
+\colorlet{cScore}{orange!22}
+\colorlet{cRisk}{red!14}
+\definecolor{cAlarm}{HTML}{C0392B}
+\colorlet{cBBbg}{orange!4}
+\colorlet{cBBborder}{orange!45}
+\colorlet{cADbg}{violet!4}
+\colorlet{cADborder}{violet!45}
+
+\begin{document}
+\begin{tikzpicture}[
+  >=Stealth,
+  every node/.style={font=\small},
+  block/.style={
+    draw=black!50, thick,
+    rounded corners=3pt,
+    align=center,
+    inner xsep=8pt, inner ysep=7pt,
+  },
+  arr/.style={
+    ->, draw=black!60, thick,
+    shorten >=1pt, shorten <=1pt,
+  },
+]
+
+% =============================================================================
+% 1. SENSOR
+% =============================================================================
+\node[block, fill=cSensor] (sensor) at (0,0) {
+  \textbf{IMU}\\[3pt]
+  \footnotesize 6 numbers per reading\\[1pt]
+  \footnotesize 3 acceleration $+$ 3 rotation\\[1pt]
+  \footnotesize 10 readings / second
+};
+
+% =============================================================================
+% 2. FEATURE COMPUTATION
+% =============================================================================
+\node[block, fill=cFeat, right=8mm of sensor] (feat) {
+  \textbf{Compute features}\\[3pt]
+  \footnotesize 6 raw $\rightarrow$ 14\\[2pt]
+  \footnotesize $+$ magnitudes $|a|,|g|$\\[1pt]
+  \footnotesize $+$ jerk (rate of change)\\[1pt]
+  \footnotesize $+$ 0.4\,s window:\\[1pt]
+  \footnotesize \hphantom{$+$ }energy, std, max
+};
+
+% =============================================================================
+% 3. THE TRAINED MODEL (voting flowcharts)
+% =============================================================================
+\newcommand{\minitree}[1]{%
+  \begin{scope}[shift={(#1,0)}]%
+    \draw[black!35, thin] (0,0.55)--(-0.22,0.28) (0,0.55)--(0.22,0.28);%
+    \draw[black!35, thin] (-0.22,0.28)--(-0.33,0.02) (-0.22,0.28)--(-0.11,0.02);%
+    \draw[black!35, thin] (0.22,0.28)--(0.11,0.02) (0.22,0.28)--(0.33,0.02);%
+    \fill[black!55] (0,0.55) circle (1.3pt);%
+    \fill[black!45] (-0.22,0.28) circle (1.1pt);%
+    \fill[black!45] (0.22,0.28) circle (1.1pt);%
+    \fill[cAlarm!70] (-0.33,0.02) circle (1.2pt);%
+    \fill[cAlarm!70] (-0.11,0.02) circle (1.2pt);%
+    \fill[cAlarm!70] (0.11,0.02) circle (1.2pt);%
+    \fill[cAlarm!70] (0.33,0.02) circle (1.2pt);%
+  \end{scope}%
+}
+\node[block, fill=cModel, minimum width=3.7cm, right=8mm of feat] (model) {%
+  \tikz[baseline=0.02cm]{%
+    \minitree{0.0}%
+    \minitree{0.95}%
+    \node[font=\small, text=black!45] at (1.75,0.28) {$\cdots$};%
+    \minitree{2.55}%
+  }\\[5pt]%
+  \textbf{Trained model}\\[3pt]%
+  \footnotesize 300 small ``yes / no''\\[1pt]%
+  \footnotesize checklists (decision trees)\\[3pt]%
+  \footnotesize each casts a weighted vote\\[1pt]%
+  \footnotesize on the 14 features%
+};
+
+% "learned from labelled recordings" banner above the model
+\coordinate (me) at ($(model.north east)+(0,0.55)$);
+\coordinate (mw) at ($(model.north west)+(0,0.55)$);
+\draw[->, black!45, thin]
+  (model.north west) -- (mw)
+  -- node[above, font=\footnotesize, text=black!55, inner sep=2pt]
+       {tuned once on labelled fall / normal recordings}
+     (me)
+  -- (model.north east);
+
+% =============================================================================
+% 4. RISK SCORE (0-100%)
+% =============================================================================
+\node[block, fill=cScore, right=8mm of model] (score) {%
+  \textbf{Add up the votes}\\[4pt]%
+  \tikz[baseline=0.0cm]{%
+    \draw[black!30, thin] (0,0) rectangle (1.6,0.18);%
+    \fill[cAlarm!55] (0,0) rectangle (0.5,0.18);%
+    \node[font=\tiny, text=black!45] at (0,-0.16) {0\%};%
+    \node[font=\tiny, text=black!45] at (1.6,-0.16) {100\%};%
+  }\\[6pt]%
+  \footnotesize fall-risk score%
+};
+
+\node[draw=black!50, circle, fill=cRisk, thick,
+      minimum size=0.95cm, right=7mm of score] (rt)
+  {\footnotesize risk};
+
+% =============================================================================
+% 5. ALARM RULE
+% =============================================================================
+\node[block, fill=cADbg, draw=cADborder, right=12mm of rt] (rule) {%
+  \tikz[baseline=0.0cm]{%
+    \def\thr{0.30}%
+    \foreach \i/\h in {0/0.10, 1/0.16, 2/0.12, 3/0.22, 4/0.46, 5/0.52}{%
+      \pgfmathparse{\h > \thr ? 1 : 0}\edef\hot{\pgfmathresult}%
+      \ifnum\hot=1%
+        \fill[cAlarm!65] ({\i*0.24},0) rectangle ({\i*0.24+0.16},\h);%
+      \else%
+        \fill[black!25] ({\i*0.24},0) rectangle ({\i*0.24+0.16},\h);%
+      \fi%
+    }%
+    \draw[black!22, very thin] (-0.03,0)--(1.5,0);%
+    \draw[cAlarm!70, thin, dashed] (-0.03,\thr)--(1.5,\thr)%
+      node[right, font=\tiny, text=cAlarm] {limit};%
+    \draw[decorate, decoration={brace, amplitude=3pt, raise=1pt}]%
+      (0.96,0.55) -- (1.36,0.55)%
+      node[midway, above=3pt, font=\tiny, text=cAlarm] {2 in a row};%
+  }\\[4pt]%
+  \textbf{Alarm rule}\\[3pt]%
+  \footnotesize fire when risk stays\\[1pt]%
+  \footnotesize above the limit for\\[1pt]%
+  \footnotesize 2 readings in a row%
+};
+
+% =============================================================================
+% 6. ALARM OUTPUT
+% =============================================================================
+\node[draw=cAlarm, circle, fill=cAlarm, text=white, very thick,
+      font=\bfseries\large, minimum size=0.95cm,
+      right=12mm of rule] (alarm) {!};
+\node[below=2mm of alarm, font=\footnotesize\bfseries, text=cAlarm]
+  {\textsc{alarm}};
+\node[below=5.5mm of alarm, font=\tiny\itshape, text=black!55, align=center]
+  {buzzer / servo};
+
+% =============================================================================
+% CONNECTIONS
+% =============================================================================
+\draw[arr] (sensor) -- (feat);
+\draw[arr] (feat)   -- (model);
+\draw[arr] (model)  -- (score);
+\draw[arr] (score)  -- (rt);
+\draw[arr] (rt)     -- (rule);
+\draw[arr] (rule)   -- (alarm);
+
+% =============================================================================
+% GROUPING BOXES
+% =============================================================================
+\begin{pgfonlayer}{background}
+  \node[draw=cADborder, fill=cADbg, rounded corners=7pt,
+        inner xsep=9pt, inner ysep=14pt,
+        fit=(rule)] (adbox) {};
+  \coordinate (bbtop) at (sensor.center |- adbox.north);
+  \coordinate (bbbot) at (sensor.center |- adbox.south);
+  \node[draw=cBBborder, fill=cBBbg, rounded corners=7pt, inner sep=8pt,
+        fit=(sensor)(feat)(model)(score)(rt)(bbtop)(bbbot)] (bbbox) {};
+\end{pgfonlayer}
+
+\node[below=2.5mm of bbbox.south, font=\footnotesize\bfseries,
+      text=orange!60!black]
+  {IMU $\rightarrow$ features $\rightarrow$ trained model $\rightarrow$ risk score};
+
+\node[above=2.5mm of adbox.north, font=\footnotesize\bfseries,
+      text=violet!65!black]
+  {Decide};
+
+\node[below=2.5mm of adbox.south, font=\footnotesize\bfseries,
+      text=violet!65!black]
+  {Alarm};
+
+% =============================================================================
+% FOOTNOTE (plain language)
+% =============================================================================
+\node[anchor=north west, align=left, font=\footnotesize, text=black!80,
+      below=8mm of bbbox.south west]
+  {\textbf{Derived features} (reading $t$; sliding window $w=4$,
+   i.e.\ 0.4\,s at $f_s=10$\,Hz):\\[6pt]
+   $\displaystyle |a|_t=\sqrt{a_x^2+a_y^2+a_z^2}\,,
+     \qquad |g|_t=\sqrt{g_x^2+g_y^2+g_z^2}$\\[8pt]
+   $\displaystyle \mathrm{jerk}_t=\big(|a|_t-|a|_{t-1}\big)\,f_s$\\[8pt]
+   $\displaystyle \mathrm{energy}_t
+     =\sqrt{\tfrac{1}{w}\sum_{i=t-w+1}^{t}|a|_i^{\,2}}
+     \qquad\text{(rolling RMS of $|a|$)}$\\[8pt]
+   $\displaystyle \mathrm{std}_t=\operatorname{std}\!\big(|a|_{\,t-w+1:t}\big),
+     \qquad \mathrm{max}_t=\max\!\big(|a|_{\,t-w+1:t}\big)
+     \qquad\text{(and likewise for $|g|$)}$};
+
+\end{tikzpicture}
+\end{document}
