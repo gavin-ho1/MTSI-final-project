@@ -84,5 +84,5 @@ Omit `--threshold`/`--alarm-mode`/`--persistence` to use whatever the checkpoint
 Best Model So Far:
 
 ```sh
-python3 -m fall_detector.live_alarm --checkpoint fall_detector/fall_model_xgb.joblib     --alarm-mode threshold --threshold 0.5 --persistence 2
+python -m fall_detector.live_alarm --checkpoint fall_detector/experiments/xgb_noise.joblib --alarm-mode threshold --threshold 0.4 --persistence 2 --plot
 ```
